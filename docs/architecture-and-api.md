@@ -1,0 +1,272 @@
+# gpufleet 系统架构与 HTTP/SSE v1 契约
+
+本文档是 Go 控制面（`internal/server`、`internal/fleet`）与 Web 控制台（`web/`）之间冻结的接口契约。默认监听地址：`127.0.0.1:8090`（启用 CORS 供 Vite 开发代理及本地调试）。
+
+---
+
+## 1. 多云接入原则
+
+| 平台 | 接入通道 | 防风控与可靠性策略 |
+|---|---|---|
+| **Google Colab** | 官方 `colab` CLI 子进程（`usage`, `sessions`, `new`, `ls`, `exec`, `stop`） | 绝不直连未公开的 `/tun/m/*`；强制 `COLAB_CLI_ASSIGN_RETRIES=0`；15 分钟窗口栅格 + 候选项 `>=12s` 间隔；`401/403/412/429` 硬熔断；保活模块通过受限接口物理隔离 `stop` |
+| **AutoDL** | 官方开发者 OpenAPI（`https://api.autodl.com/api/v1/dev/*`） | 毫元精度计算可用余额与价格上限；`GET` 严格走 Query String；释放统一走 `power_off -> shutdown -> release` 安全状态机 |
+| **Tailscale** | 官方 OAuth v2 API + 容器端 `tailscaled` | 本地 OAuth Client 换取短期 Access Token，签发 10 分钟一次性预授权 Ephemeral AuthKey；容器内自动使用 `--tun=userspace-networking`（`1055` SOCKS5 / `1056` HTTP 代理）；释放节点时同步从 tailnet 删除设备 |
+
+---
+
+## 2. REST API（Prefix: `/api/v1`）
+
+### 2.1 `GET /api/v1/health`
+
+```json
+{
+  "ok": true,
+  "version": "0.1.0",
+  "uptime_sec": 42,
+  "demo_mode": false
+}
+```
+
+### 2.2 `GET /api/v1/overview`
+
+返回聚合燃烧率、各平台账户余额、节点计数与 Colab 窗口调度状态。
+
+```json
+{
+  "updated_at": "2026-12-06T01:00:00+08:00",
+  "demo_mode": false,
+  "burn_rate": {
+    "cny_per_hour": 2.48,
+    "colab_cu_per_hour": 5.46
+  },
+  "counts": {
+    "online_nodes": 3,
+    "total_nodes": 3,
+    "desired_slots": 3,
+    "satisfied_slots": 2,
+    "healthy_keepalives": 2,
+    "tailnet_online": 3,
+    "total_vram_gb": 92
+  },
+  "colab": {
+    "channel": "colab-cli",
+    "configured": true,
+    "balance_cu": 2006.72,
+    "rate_cu_per_hr": 5.46,
+    "active_assignments": 2,
+    "circuit_breaker_tripped": false,
+    "circuit_breaker_reason": "",
+    "window_index": 14,
+    "next_window_at": "2026-12-06T01:15:22+08:00",
+    "pacing_grid_sec": 900,
+    "min_probe_gap_sec": 12
+  },
+  "autodl": {
+    "channel": "openapi",
+    "configured": true,
+    "available_yuan": 248.50,
+    "assets_milli_yuan": 250000,
+    "blocked_milli_yuan": 1500,
+    "voucher_yuan": 20.0,
+    "active_instances": 1
+  },
+  "tailscale": {
+    "channel": "oauth-v2+userspace",
+    "configured": true,
+    "tailnet": "-",
+    "online_gpu_devices": 3
+  }
+}
+```
+
+### 2.3 `GET /api/v1/nodes`
+
+返回 `{"nodes": Node[]}`。单个 `Node` 结构如下：
+
+```json
+{
+  "id": "colab:hub-xq-l4-2",
+  "name": "hub-xq-l4-2",
+  "provider": "colab",
+  "provider_id": "gpu-l4-s-ass1b0-example",
+  "slot_id": "slot-evaluator",
+  "role": "evaluator",
+  "status": "running",
+  "gpu_model": "NVIDIA L4",
+  "gpu_count": 1,
+  "vram_gb": 22,
+  "region": "colab-managed",
+  "machine_shape": "Standard",
+  "cost_per_hour": 2.73,
+  "currency": "CU",
+  "ssh_command": "",
+  "jupyter_url": "",
+  "keepalive": {
+    "enabled": true,
+    "state": "OK",
+    "last_ls_at": "2026-12-06T00:58:00Z",
+    "last_exec_at": "2026-12-06T00:55:00Z",
+    "ls_ok_count": 48,
+    "exec_ok_count": 10,
+    "consecutive_failures": 0,
+    "lost_streak": 0,
+    "last_error": ""
+  },
+  "tailscale": {
+    "enabled": true,
+    "ip": "100.80.12.34",
+    "hostname": "gpufleet-colab-l4-2",
+    "device_id": "dev-123",
+    "online": true,
+    "mode": "userspace",
+    "relay": "derp-gz",
+    "last_seen_at": "2026-12-06T00:58:10Z"
+  },
+  "lifecycle_step": "",
+  "created_at": "2026-12-05T12:50:19Z"
+}
+```
+
+- `provider` 取值：`"colab"` | `"autodl"`
+- `status` 取值：`"starting"` | `"running"` | `"shutting_down"` | `"shutdown"` | `"degraded"` | `"lost"`
+- `lifecycle_step` 用于前端步进展示，如 AutoDL 安全释放时为 `"power_off"` → `"shutting_down"` → `"shutdown"` → `"releasing"` → `"released"`。
+
+### 2.4 `POST /api/v1/nodes/provision`
+
+手动按需开通单节点并可选自动加入 Tailscale。
+
+请求：
+```json
+{
+  "provider": "autodl",
+  "name": "xq-burst-4090",
+  "role": "actor",
+  "gpu_spec": "v-48g",
+  "region": "westDC2",
+  "image_uuid": "base-image-l2t43iu6uk",
+  "max_price_yuan_per_hr": 2.8,
+  "high_mem": false,
+  "join_tailscale": true,
+  "tailscale_tags": ["tag:homelab"],
+  "bootstrap_cmd": ""
+}
+```
+
+响应 (`201 Created`):
+```json
+{
+  "ok": true,
+  "node": { "...": "Node" },
+  "bootstrap_script": "#!/usr/bin/env bash ..."
+}
+```
+
+### 2.5 `POST /api/v1/nodes/{id}/action`
+
+对指定节点执行生命周期动作。
+
+请求：
+```json
+{
+  "action": "safe_release"
+}
+```
+支持动作：`"power_on"` | `"power_off"` | `"safe_release"` | `"ping_keepalive"` | `"rejoin_tailscale"`。
+
+响应 (`200 OK`):
+```json
+{
+  "ok": true,
+  "action": "safe_release",
+  "node": { "...": "Node" },
+  "steps": ["power_off requested", "status=shutdown confirmed", "instance released", "tailscale device removed"]
+}
+```
+
+### 2.6 `GET /api/v1/pools/stock`
+
+Query 参数：`?regions=westDC2,westDC3,beijingDC2,neimengDC1`（省略时使用配置默认区域）。
+
+响应：
+```json
+{
+  "checked_at": "2026-12-06T01:00:00+08:00",
+  "autodl_stock": [
+    {
+      "region": "westDC2",
+      "gpu_model": "RTX 4090",
+      "spec_uuid_hint": "v-48g",
+      "idle_gpus": 42,
+      "total_gpus": 512,
+      "chip_corp": "nvidia",
+      "cpu_arch": "x86",
+      "checked_at": "2026-12-06T01:00:00+08:00"
+    }
+  ],
+  "colab_probes": [
+    {
+      "gpu": "G4",
+      "high_mem": false,
+      "last_probe_at": "2026-12-06T00:46:10+08:00",
+      "last_outcome": "503 Service Unavailable",
+      "elapsed_ms": 31200
+    }
+  ]
+}
+```
+
+### 2.7 `GET /api/v1/slots` 与 `PUT /api/v1/slots`
+
+声明式期望算力槽位与有序回退链（Waterfall）。
+
+```json
+{
+  "slots": [
+    {
+      "id": "slot-learner",
+      "role": "learner",
+      "target_count": 1,
+      "candidates": [
+        {"provider": "colab", "gpu": "G4", "high_mem": false},
+        {"provider": "colab", "gpu": "A100", "high_mem": true},
+        {"provider": "colab", "gpu": "H100", "high_mem": false},
+        {"provider": "autodl", "gpu": "v-48g", "region": "westDC2", "max_price_yuan": 2.8}
+      ],
+      "join_tailscale": true,
+      "keepalive_enabled": true,
+      "assigned_node_ids": [],
+      "state": "hunting",
+      "last_attempt_at": "2026-12-06T00:49:24+08:00",
+      "last_error": "Colab pools returned 503; waiting next window"
+    }
+  ]
+}
+```
+
+### 2.8 `POST /api/v1/reconcile`
+
+立即执行一轮协调（不等待下一个定时 Tick）。返回 `{"ok": true, "reconciled_at": "...", "actions": string[]}`。
+
+### 2.9 `GET /api/v1/tailscale/devices` 与 `POST /api/v1/tailscale/bootstrap-preview`
+
+- `GET /api/v1/tailscale/devices` 返回 `{"devices": [...]}`（含 `id`, `hostname`, `name`, `ip`, `tags`, `ephemeral`, `online`, `last_seen`, `client_version`）。
+- `POST /api/v1/tailscale/bootstrap-preview` 请求 `{"hostname": "gpufleet-node-1", "provider": "autodl", "tags": ["tag:homelab"], "socks5_port": 1055, "http_proxy_port": 1056}`，返回 `{"shell_script": "...", "colab_python": "..."}`（包含占位 AuthKey，**preview 接口绝不签发或回显真实 AuthKey**）。
+
+### 2.10 `GET /api/v1/events` 与 `GET /api/v1/events/recent`
+
+- `GET /api/v1/events/recent` 返回 `{"events": FleetEvent[]}`（最近 500 条以内）。
+- `GET /api/v1/events` 为 SSE 长连接（`Content-Type: text/event-stream`），推送 `event: fleet_event`：
+
+```json
+{
+  "id": 104,
+  "ts": "2026-12-06T01:00:02Z",
+  "kind": "keepalive_ok",
+  "provider": "colab",
+  "node_id": "colab:hub-xq-l4-2",
+  "slot_id": "slot-evaluator",
+  "level": "info",
+  "message": "colab ls & exec heartbeat OK",
+  "detail": "ls_ok=48 exec_ok=10"
+}
+```
