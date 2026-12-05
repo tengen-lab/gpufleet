@@ -246,6 +246,8 @@ func TestEmptyStateResponsesNeverSerializeNullSlices(t *testing.T) {
 		{http.MethodPost, "/api/v1/reconcile", []string{`"actions":[]`}},
 		{http.MethodGet, "/api/v1/tailscale/devices", []string{`"devices":[]`}},
 		{http.MethodGet, "/api/v1/events/recent", []string{`"events":[]`}},
+		{http.MethodGet, "/api/v1/auth/keys", []string{`"keys":[]`}},
+		{http.MethodGet, "/api/v1/agent-guide", []string{`"endpoints":[`, `"safety_rules":[`}},
 	}
 	for _, c := range checks {
 		status, raw := readBody(c.method, c.path, "")
@@ -275,5 +277,107 @@ func TestEmptyStateResponsesNeverSerializeNullSlices(t *testing.T) {
 	st, slotsRaw := readBody(http.MethodGet, "/api/v1/slots", "")
 	if st != http.StatusOK || !strings.Contains(slotsRaw, `"candidates":[]`) || !strings.Contains(slotsRaw, `"assigned_node_ids":[]`) || strings.Contains(slotsRaw, ":null") {
 		t.Fatalf("GET /api/v1/slots after Reconcile unexpected status=%d raw=%s", st, slotsRaw)
+	}
+}
+
+func TestAPIKeyAuthScopesAgentDiscoveryAndNodeREST(t *testing.T) {
+	cfg := config.DefaultConfig()
+	svc := fleet.NewService(fleet.ServiceDeps{Config: cfg, DemoMode: true})
+	authMgr, err := auth.NewManager(auth.ManagerConfig{
+		Enabled:   true,
+		DemoMode:  true,
+		Secret:    "unit-test-secret-key-32-chars-minimum",
+		PublicURL: "https://fleet.example.test",
+		StaticAPIKeys: []auth.StaticKeySpec{
+			{Name: "ro-watcher", Token: "ro_static_tok_123", Scope: auth.ScopeRead},
+			{Name: "admin-agent", Token: "rw_static_tok_456", Scope: auth.ScopeFull},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	srv := NewWithAuth(svc, "", cfg.Tailscale.DefaultTags, authMgr)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	doReq := func(method, path, headerName, headerVal, body string) (int, string) {
+		t.Helper()
+		var rdr io.Reader
+		if body != "" {
+			rdr = strings.NewReader(body)
+		}
+		req, err := http.NewRequest(method, ts.URL+path, rdr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if headerName != "" {
+			req.Header.Set(headerName, headerVal)
+		}
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		raw, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, string(raw)
+	}
+
+	// 1. Public discovery endpoints work without authentication.
+	if st, raw := doReq(http.MethodGet, "/api/v1/openapi.json", "", "", ""); st != http.StatusOK || !strings.Contains(raw, `"openapi":"3.1.0"`) || !strings.Contains(raw, `"/api/v1/nodes/{id}"`) {
+		t.Fatalf("GET /api/v1/openapi.json unexpected status=%d raw=%s", st, raw)
+	}
+	if st, raw := doReq(http.MethodGet, "/api/v1/agent-guide", "", "", ""); st != http.StatusOK || !strings.Contains(raw, `"base_url"`) || strings.Contains(raw, ":null") {
+		t.Fatalf("GET /api/v1/agent-guide JSON unexpected status=%d raw=%s", st, raw)
+	}
+	if st, raw := doReq(http.MethodGet, "/api/v1/agent-guide?format=markdown", "", "", ""); st != http.StatusOK || !strings.Contains(raw, "# GPUFleet Agent API Guide") {
+		t.Fatalf("GET /api/v1/agent-guide?format=markdown unexpected status=%d raw=%s", st, raw)
+	}
+
+	// 2. Read-scoped key via X-API-Key can inspect fleet & single node, but gets 403 on mutations and key admin.
+	if st, raw := doReq(http.MethodGet, "/api/v1/overview", "X-API-Key", "ro_static_tok_123", ""); st != http.StatusOK || !strings.Contains(raw, `"burn_rate"`) {
+		t.Fatalf("read key GET /overview status=%d raw=%s", st, raw)
+	}
+	if st, raw := doReq(http.MethodGet, "/api/v1/nodes/autodl%3Apro-demo4090a1", "X-API-Key", "ro_static_tok_123", ""); st != http.StatusOK || !strings.Contains(raw, `"autodl:pro-demo4090a1"`) {
+		t.Fatalf("read key GET /nodes/{id} status=%d raw=%s", st, raw)
+	}
+	if st, raw := doReq(http.MethodGet, "/api/v1/nodes/missing-id", "X-API-Key", "ro_static_tok_123", ""); st != http.StatusNotFound {
+		t.Fatalf("expected 404 on missing node, got %d raw=%s", st, raw)
+	}
+	if st, raw := doReq(http.MethodPost, "/api/v1/nodes/provision", "X-API-Key", "ro_static_tok_123", `{"provider":"autodl","gpu_spec":"v-48g"}`); st != http.StatusForbidden || !strings.Contains(raw, `"insufficient_scope"`) {
+		t.Fatalf("read key POST /provision must return 403 insufficient_scope, got %d raw=%s", st, raw)
+	}
+	if st, _ := doReq(http.MethodGet, "/api/v1/auth/keys", "X-API-Key", "ro_static_tok_123", ""); st != http.StatusForbidden {
+		t.Fatalf("read key GET /auth/keys must return 403, got %d", st)
+	}
+
+	// 3. Full-scoped static key mints a new managed gpf_ key over HTTP.
+	stCreate, createRaw := doReq(http.MethodPost, "/api/v1/auth/keys", "Authorization", "Bearer rw_static_tok_456", `{"name":"claude-agent","scope":"full"}`)
+	if stCreate != http.StatusCreated {
+		t.Fatalf("POST /api/v1/auth/keys status=%d raw=%s", stCreate, createRaw)
+	}
+	var minted auth.CreateAPIKeyResult
+	if err := json.Unmarshal([]byte(createRaw), &minted); err != nil || !strings.HasPrefix(minted.Token, "gpf_") {
+		t.Fatalf("unexpected minted payload: err=%v raw=%s", err, createRaw)
+	}
+
+	// 4. Minted key can check /auth/session and execute DELETE /api/v1/nodes/{id}.
+	if st, raw := doReq(http.MethodGet, "/api/v1/auth/session", "Authorization", "Bearer "+minted.Token, ""); st != http.StatusOK || !strings.Contains(raw, `"auth_method":"api_key"`) {
+		t.Fatalf("GET /auth/session with Bearer key status=%d raw=%s", st, raw)
+	}
+	if st, raw := doReq(http.MethodDelete, "/api/v1/nodes/autodl%3Apro-demo4090a1", "Authorization", "Bearer "+minted.Token, ""); st != http.StatusOK || !strings.Contains(raw, `"safe_release"`) {
+		t.Fatalf("DELETE /nodes/{id} status=%d raw=%s", st, raw)
+	}
+
+	// 5. Revoke minted key -> subsequent request gets 401 with session_expired=false.
+	if st, _ := doReq(http.MethodDelete, "/api/v1/auth/keys/"+minted.Key.ID, "Authorization", "Bearer rw_static_tok_456", ""); st != http.StatusOK {
+		t.Fatalf("DELETE /auth/keys/{id} status=%d", st)
+	}
+	stAfter, rawAfter := doReq(http.MethodGet, "/api/v1/overview", "Authorization", "Bearer "+minted.Token, "")
+	if stAfter != http.StatusUnauthorized || !strings.Contains(rawAfter, `"session_expired":false`) {
+		t.Fatalf("revoked key must return 401 session_expired=false, got %d raw=%s", stAfter, rawAfter)
 	}
 }

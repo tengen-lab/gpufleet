@@ -5,14 +5,14 @@
 ## 1. 模块分工边界
 
 - **Go 控制面与 CLI**（归后端改动范围）：
-  - `cmd/gpufleet/` — CLI 入口与常驻控制面服务（`serve [--require-auth]`, `status`, `colab`, `autodl`, `tailscale`, `reconcile`）
-  - `internal/config/` — 平台配置、环境变量与 1Password `op://` 引用解析（密钥仅驻留内存，禁止打印或落盘）
-  - `internal/auth/` — Resend 邮箱 OTP 验证码与 Magic Link 登录、30 天滑动 HttpOnly Session 自动续期与原位过期重登识别
+  - `cmd/gpufleet/` — CLI 入口与常驻控制面服务（`serve [--require-auth]`, `status`, `reconcile`, `token <create|list|revoke>`, `api <guide|overview|nodes|stock|slots|provision|action|release|...>`, `colab`, `autodl`, `tailscale`）
+  - `internal/config/` — 平台配置、环境变量（含 `GPUFLEET_API_KEY` / `GPUFLEET_API_KEYS`）与 1Password `op://` 引用解析（密钥仅驻留内存，禁止打印或落盘）
+  - `internal/auth/` — Resend 邮箱 OTP 验证码与 Magic Link 登录、30 天滑动 HttpOnly Session、以及持久/环境变量 Agent API Keys（`gpf_`、`full`/`read` 作用域、SHA-256 存储）
   - `internal/colab/` — Google Colab 官方 `colab` CLI 封装（含孤儿接管 `AdoptOrphanSession`、Web OAuth 2 步重授权）、窗口调度与同窗 503 短路、防风控熔断器及双通道保活器（30s 降级快试）
   - `internal/autodl/` — AutoDL 官方开发者 OpenAPI 客户端（账户余额、多区库存雷达、容器实例 Pro 生命周期、弹性部署 ESD）
   - `internal/tailscale/` — Tailscale 官方 OAuth v2 API 客户端与容器友好型 `userspace-networking` 引导脚本生成器
   - `internal/fleet/` — 统一节点状态模型、优先级配额预留与故障降级 Waterfall 协调器、SSE 事件总线
-  - `internal/server/` — REST JSON + SSE HTTP 服务、认证中间件、云端凭据重连接口与静态 SPA 托管
+  - `internal/server/` — REST JSON + SSE HTTP 服务、会话与 API Key 作用域中间件、OpenAPI 3.1 / Agent 手册自发现、云端凭据重连接口与静态 SPA 托管
 - **Web 控制台**（归前端改动范围）：
   - `web/` — Vite + React + TypeScript 控制台
   - `docs/frontend-design-research.md` — 前端视觉与交互调研文档

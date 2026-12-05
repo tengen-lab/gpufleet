@@ -52,6 +52,10 @@ func run(args []string) error {
 		return cmdAutoDL(ctx, args[1:])
 	case "tailscale":
 		return cmdTailscale(ctx, args[1:])
+	case "token":
+		return cmdToken(ctx, args[1:])
+	case "api":
+		return cmdAPI(ctx, args[1:])
 	default:
 		printUsage()
 		return fmt.Errorf("unknown command %q", args[0])
@@ -65,6 +69,8 @@ Commands:
   serve       Start HTTP/SSE API server & optional Web Console (--demo, --addr, --web-dir)
   status      Print aggregated provider balances, slots, and nodes JSON
   reconcile   Run one or continuous waterfall slot reconciliation pass
+  token       Manage persistent agent API keys (create | list | revoke)
+  api         Remote Agent HTTP CLI against a running server (guide | overview | nodes | provision | release ...)
   colab       Official colab CLI wrapper commands: usage | sessions | keepalive
   autodl      AutoDL OpenAPI commands: balance | stock | instances | inspect | create | power-on | power-off | safe-release
   tailscale   Tailscale OAuth v2 commands: devices | mint-key | render-bootstrap`)
@@ -130,11 +136,19 @@ func cmdServe(ctx context.Context, args []string) error {
 
 	authSecret, _ := config.ResolveSecret(cfg.Auth.Secret, cfg.Auth.SecretRef, nil)
 	resendKey, _ := config.ResolveSecret(cfg.Auth.ResendAPIKey, cfg.Auth.ResendAPIKeyRef, nil)
+	staticKeys, err := config.ResolveStaticAPIKeys(cfg.Auth, nil)
+	if err != nil {
+		return fmt.Errorf("resolve api keys: %w", err)
+	}
+	staticSpecs := make([]auth.StaticKeySpec, 0, len(staticKeys))
+	for _, k := range staticKeys {
+		staticSpecs = append(staticSpecs, auth.StaticKeySpec{Name: k.Name, Token: k.Token, Scope: k.Scope})
+	}
 	var authStatePath string
 	if strings.TrimSpace(cfg.StateFile) != "" {
 		authStatePath = filepath.Join(filepath.Dir(cfg.StateFile), "auth.state.json")
 	}
-	authEnabled := cfg.Auth.Enabled || *requireAuth
+	authEnabled := cfg.Auth.Enabled || *requireAuth || len(staticSpecs) > 0
 	mailer := auth.NewResendMailer(resendKey, cfg.Auth.ResendFromEmail)
 	authMgr, err := auth.NewManager(auth.ManagerConfig{
 		Enabled:       authEnabled,
@@ -143,6 +157,7 @@ func cmdServe(ctx context.Context, args []string) error {
 		Secret:        authSecret,
 		PublicURL:     cfg.Auth.PublicURL,
 		AllowedEmails: cfg.Auth.AllowedEmails,
+		StaticAPIKeys: staticSpecs,
 		SessionTTL:    time.Duration(max(1, cfg.Auth.SessionTTLHours)) * time.Hour,
 		Mailer:        mailer,
 	})

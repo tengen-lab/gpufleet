@@ -295,3 +295,49 @@ Query 参数：`?regions=westDC2,westDC3,beijingDC2,neimengDC1`（省略时使�
 - `POST /api/v1/providers/colab/auth/start` (`{"force": bool}`)：拉起官方 Google OAuth `InstalledAppFlow`（`REMOTE_REDIRECT_URI`），返回可直接打开授权的 `auth_url`。
 - `POST /api/v1/providers/colab/auth/complete` (`{"code": "..."}`)：提交 Google 返回的 authorization code，写入本地 keyring 后自动运行 `colab usage` 验证并恢复 `WindowScheduler` 探测许可。
 - `PUT /api/v1/providers/credentials`：在线热更新内存中的 AutoDL Token 或 Tailscale OAuth 凭据（不落盘明文、不重启服务）。
+
+### 2.13 Agent API Keys、作用域与自发现接口
+
+除面向浏览器用户的 Resend 邮箱 OTP Cookie 会话外，控制面支持直接面向自主 Agent、脚本与 CI 的持久/环境变量 API Key 鉴权与接口自发现。
+
+- **认证请求头**（二选一）：
+  - `Authorization: Bearer <token>`
+  - `X-API-Key: <token>`
+- **两种来源**：
+  1. **托管持久化 Key**：由 `gpufleet token create` 或 `POST /api/v1/auth/keys` 签发，固定前缀 `gpf_`，服务端仅将 SHA-256 哈希写入 `auth.state.json`（明文仅创建时返回一次），支持通过 Web 或 API 吊销。
+  2. **环境变量静态 Key**：通过 `GPUFLEET_API_KEY`（默认 `full`）或 `GPUFLEET_API_KEYS="ci-ro:read:<tok>,agent:<tok>"`（或 `op://` 引用）注入内存，`source="env"` 不可通过 API 吊销。
+- **双作用域（Scope）**：
+  - `read`：仅允许只读 `GET` 接口（含 `/api/v1/nodes/{id}` 与 SSE `/api/v1/events`）；调用任何变更接口或 `/api/v1/auth/keys*` 返回 `HTTP 403`：
+    ```json
+    {"ok": false, "error": "insufficient scope: full access required", "code": "insufficient_scope"}
+    ```
+  - `full`：完整读写及 API Key 管理权限。
+  - 无效或已吊销的 API Key 固定返回 `HTTP 401` 且 `session_expired: false`，绝不触发浏览器续期弹窗。
+- **`GET /api/v1/auth/session` 扩展字段**（兼容旧前端可选读取）：
+  - 新增可选字段：`auth_method`（`"session" | "api_key" | "none"`）、`scope`（`"full" | "read"`）、`key_id`。
+- **API Key 管理接口**（均需 `full` 权限）：
+  - `GET /api/v1/auth/keys`：返回 `{"keys": APIKey[]}`（空状态返回 `[]`）：
+    ```json
+    {
+      "keys": [
+        {
+          "id": "key_a1b2c3d4e5f6",
+          "name": "claude-code",
+          "prefix": "gpf_9f3c1e2a...",
+          "scope": "full",
+          "source": "managed",
+          "created_by": "ops@example.com",
+          "created_at": "2026-12-06T02:00:00Z",
+          "expires_at": "",
+          "last_used_at": "2026-12-06T02:10:00Z"
+        }
+      ]
+    }
+    ```
+  - `POST /api/v1/auth/keys`：请求 `{"name": "claude-code", "scope": "full", "ttl_days": 0}`（`scope` 默认 `"full"`，`ttl_days=0` 永不过期）；返回 `201 Created`：`{"ok": true, "token": "gpf_...", "key": { "...": "APIKey" }}`。
+  - `DELETE /api/v1/auth/keys/{id}`：吊销托管 Key，返回 `200 {"ok": true}`（静态 `env` Key 返回 `400`，不存在返回 `404`）。
+- **单节点与 Agent 自发现接口**：
+  - `GET /api/v1/nodes/{id}`（`read`）：查询单节点详情 `{"ok": true, "node": Node}`（不存在返回 `404`）。
+  - `DELETE /api/v1/nodes/{id}`（`full`）：REST 语义化安全释放节点，等价于 `POST /api/v1/nodes/{id}/action` `{"action": "safe_release"}`。
+  - `GET /api/v1/openapi.json`（公开）：返回 OpenAPI 3.1.0 JSON 规范。
+  - `GET /api/v1/agent-guide`（公开）：返回供 Agent 阅读的结构化 JSON；传入 `?format=markdown` 或 `Accept: text/markdown` 返回纯 Markdown 快速上手手册。

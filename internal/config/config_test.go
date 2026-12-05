@@ -51,3 +51,42 @@ func TestLoadConfigAndEnvOverride(t *testing.T) {
 		t.Fatalf("unexpected Colab.Bin: %q", cfg.Colab.Bin)
 	}
 }
+
+func TestAPIKeyEnvAndRedaction(t *testing.T) {
+	t.Setenv("GPUFLEET_API_KEY", "test-primary-secret-token")
+	t.Setenv("GPUFLEET_API_KEYS", "observer:read:ro-secret-token,bot:full:rw-secret-token,bare-secret")
+
+	cfg, err := Load("")
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if !cfg.Auth.Enabled {
+		t.Fatalf("expected cfg.Auth.Enabled=true when GPUFLEET_API_KEY is set")
+	}
+	raw, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, secret := range []string{"test-primary-secret-token", "ro-secret-token", "rw-secret-token", "bare-secret"} {
+		if strings.Contains(string(raw), secret) {
+			t.Fatalf("API key leaked in JSON serialization: %s", string(raw))
+		}
+	}
+
+	keys, err := ResolveStaticAPIKeys(cfg.Auth, nil)
+	if err != nil {
+		t.Fatalf("ResolveStaticAPIKeys: %v", err)
+	}
+	if len(keys) != 4 {
+		t.Fatalf("expected 4 resolved static keys, got %d: %+v", len(keys), keys)
+	}
+	if keys[0].Name != "default-env" || keys[0].Scope != "full" {
+		t.Fatalf("unexpected keys[0]: %+v", keys[0])
+	}
+	if keys[1].Name != "observer" || keys[1].Scope != "read" || keys[1].Token != "ro-secret-token" {
+		t.Fatalf("unexpected keys[1]: %+v", keys[1])
+	}
+	if keys[3].Scope != "full" || keys[3].Token != "bare-secret" {
+		t.Fatalf("unexpected keys[3]: %+v", keys[3])
+	}
+}

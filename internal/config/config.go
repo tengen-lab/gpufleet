@@ -43,17 +43,35 @@ type Config struct {
 	Slots      []SlotConfig    `json:"slots"`
 }
 
-// AuthConfig configures passwordless Resend email OTP + Magic Link login and sliding sessions.
+// AuthConfig configures passwordless Resend email OTP + Magic Link login, sliding sessions, and agent API keys.
 type AuthConfig struct {
-	Enabled         bool         `json:"enabled"`
-	Secret          SecretString `json:"secret,omitempty"`
-	SecretRef       string       `json:"secret_ref,omitempty"`
-	PublicURL       string       `json:"public_url"`
-	ResendAPIKey    SecretString `json:"resend_api_key,omitempty"`
-	ResendAPIKeyRef string       `json:"resend_api_key_ref,omitempty"`
-	ResendFromEmail string       `json:"resend_from_email"`
-	AllowedEmails   []string     `json:"allowed_emails"`
-	SessionTTLHours int          `json:"session_ttl_hours"`
+	Enabled         bool                 `json:"enabled"`
+	Secret          SecretString         `json:"secret,omitempty"`
+	SecretRef       string               `json:"secret_ref,omitempty"`
+	PublicURL       string               `json:"public_url"`
+	ResendAPIKey    SecretString         `json:"resend_api_key,omitempty"`
+	ResendAPIKeyRef string               `json:"resend_api_key_ref,omitempty"`
+	ResendFromEmail string               `json:"resend_from_email"`
+	AllowedEmails   []string             `json:"allowed_emails"`
+	SessionTTLHours int                  `json:"session_ttl_hours"`
+	APIKey          SecretString         `json:"api_key,omitempty"`
+	APIKeyRef       string               `json:"api_key_ref,omitempty"`
+	APIKeys         []StaticAPIKeyConfig `json:"api_keys,omitempty"`
+}
+
+// StaticAPIKeyConfig declares an environment/config-injected API key for agents and automation.
+type StaticAPIKeyConfig struct {
+	Name   string       `json:"name"`
+	Key    SecretString `json:"key,omitempty"`
+	KeyRef string       `json:"key_ref,omitempty"`
+	Scope  string       `json:"scope,omitempty"` // "full" (default) or "read"
+}
+
+// ResolvedAPIKey holds a resolved static API key ready for registration with the auth manager.
+type ResolvedAPIKey struct {
+	Name  string
+	Token string
+	Scope string
 }
 
 // ColabConfig configures official `colab` CLI execution and anti-risk-control pacing.
@@ -261,6 +279,19 @@ func (c *Config) ApplyEnv() {
 			c.Auth.AllowedEmails = emails
 		}
 	}
+	if v := strings.TrimSpace(os.Getenv("GPUFLEET_API_KEY")); v != "" {
+		c.Auth.APIKey = SecretString(v)
+	}
+	if v := strings.TrimSpace(os.Getenv("GPUFLEET_API_KEY_REF")); v != "" {
+		c.Auth.APIKeyRef = v
+	}
+	if v := strings.TrimSpace(os.Getenv("GPUFLEET_API_KEYS")); v != "" {
+		for idx, rawEntry := range strings.Split(v, ",") {
+			if entry := parseEnvAPIKeyEntry(rawEntry, idx+1); entry.Key != "" {
+				c.Auth.APIKeys = append(c.Auth.APIKeys, entry)
+			}
+		}
+	}
 	explicitAuth := strings.ToLower(strings.TrimSpace(os.Getenv("GPUFLEET_AUTH_ENABLED")))
 	switch explicitAuth {
 	case "true", "1", "yes":
@@ -268,10 +299,73 @@ func (c *Config) ApplyEnv() {
 	case "false", "0", "no":
 		c.Auth.Enabled = false
 	default:
-		if c.Auth.ResendAPIKey != "" || c.Auth.ResendAPIKeyRef != "" || len(c.Auth.AllowedEmails) > 0 {
+		if c.Auth.ResendAPIKey != "" || c.Auth.ResendAPIKeyRef != "" || len(c.Auth.AllowedEmails) > 0 ||
+			c.Auth.APIKey != "" || c.Auth.APIKeyRef != "" || len(c.Auth.APIKeys) > 0 {
 			c.Auth.Enabled = true
 		}
 	}
+}
+
+func parseEnvAPIKeyEntry(raw string, index int) StaticAPIKeyConfig {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return StaticAPIKeyConfig{}
+	}
+	parts3 := strings.SplitN(s, ":", 3)
+	if len(parts3) == 3 {
+		scope := strings.ToLower(strings.TrimSpace(parts3[1]))
+		if scope == "full" || scope == "read" {
+			tok := strings.TrimSpace(parts3[2])
+			if tok == "" {
+				return StaticAPIKeyConfig{}
+			}
+			name := strings.TrimSpace(parts3[0])
+			if name == "" {
+				name = fmt.Sprintf("env-%d", index)
+			}
+			return StaticAPIKeyConfig{Name: name, Key: SecretString(tok), Scope: scope}
+		}
+	}
+	if parts2 := strings.SplitN(s, ":", 2); len(parts2) == 2 && strings.TrimSpace(parts2[1]) != "" {
+		name := strings.TrimSpace(parts2[0])
+		if name == "" {
+			name = fmt.Sprintf("env-%d", index)
+		}
+		return StaticAPIKeyConfig{Name: name, Key: SecretString(strings.TrimSpace(parts2[1])), Scope: "full"}
+	}
+	return StaticAPIKeyConfig{Name: fmt.Sprintf("env-%d", index), Key: SecretString(s), Scope: "full"}
+}
+
+// ResolveStaticAPIKeys resolves literal/op:// static API keys from AuthConfig into memory.
+func ResolveStaticAPIKeys(cfg AuthConfig, custom SecretResolver) ([]ResolvedAPIKey, error) {
+	var out []ResolvedAPIKey
+	if tok, err := ResolveSecret(cfg.APIKey, cfg.APIKeyRef, custom); err != nil {
+		return nil, fmt.Errorf("resolve auth.api_key: %w", err)
+	} else if tok != "" {
+		out = append(out, ResolvedAPIKey{Name: "default-env", Token: tok, Scope: "full"})
+	}
+	for i, item := range cfg.APIKeys {
+		tok, err := ResolveSecret(item.Key, item.KeyRef, custom)
+		if err != nil {
+			return nil, fmt.Errorf("resolve auth.api_keys[%d]: %w", i, err)
+		}
+		if tok == "" {
+			continue
+		}
+		name := strings.TrimSpace(item.Name)
+		if name == "" {
+			name = fmt.Sprintf("env-%d", i+1)
+		}
+		scope := strings.ToLower(strings.TrimSpace(item.Scope))
+		if scope == "" {
+			scope = "full"
+		}
+		if scope != "full" && scope != "read" {
+			return nil, fmt.Errorf("auth.api_keys[%d] invalid scope %q (want full or read)", i, item.Scope)
+		}
+		out = append(out, ResolvedAPIKey{Name: name, Token: tok, Scope: scope})
+	}
+	return out, nil
 }
 
 // SecretResolver fetches secret values from literal config/env or 1Password `op://` references.

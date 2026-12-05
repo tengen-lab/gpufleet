@@ -5,7 +5,10 @@
 ## 核心能力
 
 - **Google Colab 官方 CLI 实战调度与保活**：严格通过官方原生 `colab` CLI 子进程操作；内建按槽位优先级排序与并发配额预留（防止低优槽位挤占高优主训配额）、孤儿（`[?]`）算力自动收编、15 分钟窗口栅格 + 同窗 503 短路 + 超时 503 后 18s 幽灵分配检查、`403/412/429` 硬熔断、以及 30s 降级快试双通道保活器。
-- **平台 Resend 邮箱登录与过期原位续期**：通过 Resend HTTP API 发送 6 位数字验证码与一键 Magic Link，支持首人自动入驻或邮箱白名单限制、30 天 HttpOnly Cookie 滑动自动续期；过期时精准返回 `session_expired + expired_email` 以便前端原位弹窗续期而不丢草稿；同时提供 Web 端 2 步 Google OAuth 引导与 AutoDL/Tailscale 凭据在线轮换。
+- **平台 Resend 邮箱登录 + Agent API Key 双模鉴权**：
+  - 浏览器端：Resend HTTP API 发送 6 位数字验证码与一键 Magic Link，支持 30 天 HttpOnly Cookie 滑动自动续期及过期原位弹窗。
+  - Agent / 自动化端：支持通过 `gpufleet token create`、Web 面板或环境变量 `GPUFLEET_API_KEY` / `GPUFLEET_API_KEYS` 签发带 `full`（读写）或 `read`（只读）作用域的 `Bearer` / `X-API-Key` 令牌；内置 `GET /api/v1/openapi.json`、`GET /api/v1/agent-guide?format=markdown` 接口自发现，以及 `gpufleet api` 远程 CLI 客户端。
+  - 云端凭据：Web 端提供 2 步 Google OAuth 重授权与 AutoDL / Tailscale 凭据在线轮换。
 - **AutoDL 开发者 OpenAPI 集成**：打通账户余额（毫元换算）、多区 GPU 库存实时扫描、容器实例 Pro 创建/快照/状态轮询/安全关机释放状态机、以及弹性部署（ESD）监控与控制。
 - **容器友好型 Tailscale 自动入网**：通过 Tailscale OAuth v2 签发一次性 10 分钟预授权 Ephemeral AuthKey，针对无 `/dev/net/tun` 的 GPU 容器自动生成并执行 `userspace-networking`（`1055` SOCKS5 / `1056` HTTP 代理）引导，释放实例时同步清理设备。
 - **统一需求槽位 Waterfall 协调器**：声明期望算力槽位（例如优先申请 Colab `G4/A100/H100`，不可用时按价格上限回退到 AutoDL 指定机型与区域），并提供 REST / SSE 实时事件流与 Web 控制台。
@@ -28,6 +31,33 @@
 ```bash
 go run ./cmd/gpufleet serve --demo --require-auth --addr 127.0.0.1:8090
 ```
+
+## Agent 与脚本调用
+
+1. **环境变量静态密钥**（适合 Docker / CI，启动即用）：
+   ```bash
+   export GPUFLEET_API_KEY="your-secret-token"
+   # 或区分只读/读写多密钥：GPUFLEET_API_KEYS="observer:read:tok1,orchestrator:full:tok2"
+   ```
+2. **命令行签发持久化 `gpf_` Key**（仅存 SHA-256 哈希）：
+   ```bash
+   gpufleet token create --name claude-code --scope full --ttl-days 90
+   ```
+3. **Agent 自发现与远程 CLI / curl 调用**：
+   ```bash
+   # 读取面向 Agent 的规范说明（JSON 或 Markdown）与 OpenAPI 3.1.0 Schema
+   curl -fsSL http://127.0.0.1:8090/api/v1/agent-guide?format=markdown
+   curl -fsSL http://127.0.0.1:8090/api/v1/openapi.json
+
+   # 直接使用 Bearer / X-API-Key 调用 REST API
+   curl -fsSL -H "Authorization: Bearer $GPUFLEET_API_KEY" http://127.0.0.1:8090/api/v1/overview
+
+   # 或使用内置远程客户端（读取 GPUFLEET_URL 与 GPUFLEET_API_KEY）
+   GPUFLEET_API_KEY="gpf_..." gpufleet api overview
+   GPUFLEET_API_KEY="gpf_..." gpufleet api stock --regions westDC2,westDC3
+   GPUFLEET_API_KEY="gpf_..." gpufleet api provision --provider autodl --gpu v-48g --region westDC2 --name worker-1 --max-price 2.8
+   GPUFLEET_API_KEY="gpf_..." gpufleet api release --id autodl:pro-xxx
+   ```
 
 ## Docker / GHCR 部署（推荐）
 

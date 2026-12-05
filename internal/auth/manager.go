@@ -41,6 +41,9 @@ type User struct {
 type SessionStatus struct {
 	Authenticated    bool   `json:"authenticated"`
 	AuthRequired     bool   `json:"auth_required"`
+	AuthMethod       string `json:"auth_method,omitempty"`
+	Scope            string `json:"scope,omitempty"`
+	KeyID            string `json:"key_id,omitempty"`
 	SessionExpired   bool   `json:"session_expired"`
 	ExpiredEmail     string `json:"expired_email,omitempty"`
 	User             *User  `json:"user"`
@@ -88,9 +91,10 @@ type persistedAuthState struct {
 	SecretHex        string                   `json:"secret_hex"`
 	RegisteredEmails []string                 `json:"registered_emails"`
 	Sessions         map[string]sessionRecord `json:"sessions"`
+	APIKeys          map[string]apiKeyRecord  `json:"api_keys,omitempty"`
 }
 
-// ManagerConfig initializes an email OTP + sliding-cookie Manager.
+// ManagerConfig initializes an email OTP + sliding-cookie + API key Manager.
 type ManagerConfig struct {
 	Enabled       bool
 	DemoMode      bool
@@ -98,6 +102,7 @@ type ManagerConfig struct {
 	Secret        string
 	PublicURL     string
 	AllowedEmails []string
+	StaticAPIKeys []StaticKeySpec
 	SessionTTL    time.Duration
 	CodeTTL       time.Duration
 	Cooldown      time.Duration
@@ -105,7 +110,7 @@ type ManagerConfig struct {
 	NowFunc       func() time.Time
 }
 
-// Manager coordinates passwordless Resend OTP, magic links, HMAC cookies, and in-place renewal.
+// Manager coordinates passwordless Resend OTP, magic links, HMAC cookies, in-place renewal, and agent API keys.
 type Manager struct {
 	enabled    bool
 	demoMode   bool
@@ -122,8 +127,12 @@ type Manager struct {
 	allowedEmails    map[string]bool
 	registeredEmails map[string]bool
 	sessions         map[string]sessionRecord
+	apiKeys          map[string]apiKeyRecord
+	staticKeys       []staticKeyRecord
 	challenges       map[string]*emailChallenge
 	magicIndex       map[string]string // magicHash -> normalized email
+	stateModTime     time.Time
+	stateSize        int64
 }
 
 // NewManager initializes an authentication Manager, loading persisted sessions/HMAC secret if available.
@@ -161,6 +170,7 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 		allowedEmails:    make(map[string]bool),
 		registeredEmails: make(map[string]bool),
 		sessions:         make(map[string]sessionRecord),
+		apiKeys:          make(map[string]apiKeyRecord),
 		challenges:       make(map[string]*emailChallenge),
 		magicIndex:       make(map[string]string),
 	}
@@ -168,6 +178,9 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 		if e := normalizeEmail(raw); e != "" {
 			m.allowedEmails[e] = true
 		}
+	}
+	if err := m.registerStaticKeysLocked(cfg.StaticAPIKeys); err != nil {
+		return nil, err
 	}
 
 	if m.statePath != "" && !m.demoMode {
@@ -210,6 +223,7 @@ func (m *Manager) SendCode(ctx context.Context, rawEmail string) (SendCodeResult
 
 	now := m.nowFn()
 	m.mu.Lock()
+	m.syncFromDiskLocked()
 	if !m.isEmailPermittedLocked(email) {
 		m.mu.Unlock()
 		return SendCodeResult{}, ErrEmailNotAllowed
@@ -313,6 +327,7 @@ func (m *Manager) VerifyCode(rawEmail, rawCode string) (SessionStatus, string, e
 	now := m.nowFn()
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.syncFromDiskLocked()
 
 	ch := m.challenges[email]
 	if ch == nil || now.After(ch.ExpiresAt) {
@@ -350,6 +365,7 @@ func (m *Manager) VerifyMagicToken(rawToken string) (SessionStatus, string, erro
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.syncFromDiskLocked()
 
 	email, ok := m.magicIndex[tokHash]
 	if !ok {
@@ -402,8 +418,8 @@ func (m *Manager) issueSessionLocked(email string, now time.Time) (SessionStatus
 	}, signed, nil
 }
 
-// CheckRequest inspects cookie or Bearer auth, distinguishing unauthenticated vs expired sessions
-// and automatically sliding valid sessions forward once past 25% of SessionTTL.
+// CheckRequest inspects header API key (`X-API-Key` or `Authorization: Bearer`) or session cookie,
+// distinguishing expired sessions vs API keys and sliding valid cookie sessions forward past 25% of SessionTTL.
 func (m *Manager) CheckRequest(r *http.Request) SessionStatus {
 	st := SessionStatus{
 		AuthRequired:     m != nil && m.enabled,
@@ -412,24 +428,54 @@ func (m *Manager) CheckRequest(r *http.Request) SessionStatus {
 	}
 	if m == nil {
 		st.Authenticated = true
-		return st
-	}
-	raw := extractRequestToken(r)
-	if raw == "" {
-		if !m.enabled {
-			st.Authenticated = true
-		}
+		st.AuthMethod = "none"
+		st.Scope = ScopeFull
 		return st
 	}
 
 	now := m.nowFn()
+	hdrTok, fromAPIKeyHdr := extractHeaderCredential(r)
+
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.syncFromDiskLocked()
+
+	if hdrTok != "" {
+		if stKey, handled := m.checkAPIKeyLocked(hdrTok, fromAPIKeyHdr, now); handled {
+			stKey.AuthRequired = m.enabled
+			stKey.ResendConfigured = st.ResendConfigured
+			stKey.DemoMode = st.DemoMode
+			if stKey.Authenticated {
+				return stKey
+			}
+			if !m.enabled {
+				st.Authenticated = true
+				st.AuthMethod = "none"
+				st.Scope = ScopeFull
+			}
+			return st
+		}
+	}
+
+	raw := hdrTok
+	if raw == "" {
+		raw = extractCookieToken(r)
+	}
+	if raw == "" {
+		if !m.enabled {
+			st.Authenticated = true
+			st.AuthMethod = "none"
+			st.Scope = ScopeFull
+		}
+		return st
+	}
 
 	claims, sigOK := m.verifyTokenSignatureLocked(raw)
 	if !sigOK {
 		if !m.enabled {
 			st.Authenticated = true
+			st.AuthMethod = "none"
+			st.Scope = ScopeFull
 		}
 		return st
 	}
@@ -440,6 +486,8 @@ func (m *Manager) CheckRequest(r *http.Request) SessionStatus {
 	if expiredByClaim || expiredByStore {
 		if !m.enabled {
 			st.Authenticated = true
+			st.AuthMethod = "none"
+			st.Scope = ScopeFull
 			return st
 		}
 		st.Authenticated = false
@@ -449,6 +497,8 @@ func (m *Manager) CheckRequest(r *http.Request) SessionStatus {
 	}
 
 	st.Authenticated = true
+	st.AuthMethod = "session"
+	st.Scope = ScopeFull
 	st.User = &User{Email: rec.Email, Role: rec.Role}
 	st.ExpiresAt = rec.ExpiresAt.UTC().Format(time.RFC3339)
 
@@ -474,6 +524,7 @@ func (m *Manager) Logout(r *http.Request) {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.syncFromDiskLocked()
 	claims, sigOK := m.verifyTokenSignatureLocked(raw)
 	if !sigOK {
 		return
@@ -565,7 +616,22 @@ func (m *Manager) verifyTokenSignatureLocked(tok string) (tokenClaims, bool) {
 	return claims, true
 }
 
+func (m *Manager) syncFromDiskLocked() {
+	if m.statePath == "" || m.demoMode {
+		return
+	}
+	info, err := os.Stat(m.statePath)
+	if err != nil {
+		return
+	}
+	if info.ModTime().Equal(m.stateModTime) && info.Size() == m.stateSize {
+		return
+	}
+	_ = m.loadLocked()
+}
+
 func (m *Manager) loadLocked() error {
+	info, statErr := os.Stat(m.statePath)
 	raw, err := os.ReadFile(m.statePath)
 	if err != nil {
 		return err
@@ -577,16 +643,36 @@ func (m *Manager) loadLocked() error {
 	if sec, err := hex.DecodeString(st.SecretHex); err == nil && len(sec) >= 16 {
 		m.secret = sec
 	}
+	reg := make(map[string]bool, len(st.RegisteredEmails))
 	for _, e := range st.RegisteredEmails {
 		if norm := normalizeEmail(e); norm != "" {
-			m.registeredEmails[norm] = true
+			reg[norm] = true
 		}
 	}
+	m.registeredEmails = reg
+
 	now := m.nowFn()
+	loadedSessions := make(map[string]sessionRecord, len(st.Sessions))
 	for id, rec := range st.Sessions {
 		if !rec.Revoked && now.Before(rec.ExpiresAt) {
-			m.sessions[id] = rec
+			loadedSessions[id] = rec
 		}
+	}
+	m.sessions = loadedSessions
+
+	loadedKeys := make(map[string]apiKeyRecord, len(st.APIKeys))
+	for id, rec := range st.APIKeys {
+		if !rec.Revoked && (rec.ExpiresAt.IsZero() || now.Before(rec.ExpiresAt)) {
+			if rec.Scope == "" {
+				rec.Scope = ScopeFull
+			}
+			loadedKeys[id] = rec
+		}
+	}
+	m.apiKeys = loadedKeys
+	if statErr == nil {
+		m.stateModTime = info.ModTime()
+		m.stateSize = info.Size()
 	}
 	return nil
 }
@@ -602,6 +688,12 @@ func (m *Manager) saveLocked() error {
 			activeSessions[id] = rec
 		}
 	}
+	activeKeys := make(map[string]apiKeyRecord)
+	for id, rec := range m.apiKeys {
+		if !rec.Revoked && (rec.ExpiresAt.IsZero() || now.Before(rec.ExpiresAt)) {
+			activeKeys[id] = rec
+		}
+	}
 	reg := make([]string, 0, len(m.registeredEmails))
 	for e := range m.registeredEmails {
 		reg = append(reg, e)
@@ -610,6 +702,7 @@ func (m *Manager) saveLocked() error {
 		SecretHex:        hex.EncodeToString(m.secret),
 		RegisteredEmails: reg,
 		Sessions:         activeSessions,
+		APIKeys:          activeKeys,
 	}
 	raw, err := json.MarshalIndent(st, "", "  ")
 	if err != nil {
@@ -622,20 +715,45 @@ func (m *Manager) saveLocked() error {
 	if err := os.WriteFile(tmp, append(raw, '\n'), 0o600); err != nil {
 		return err
 	}
-	return os.Rename(tmp, m.statePath)
+	if err := os.Rename(tmp, m.statePath); err != nil {
+		return err
+	}
+	if info, err := os.Stat(m.statePath); err == nil {
+		m.stateModTime = info.ModTime()
+		m.stateSize = info.Size()
+	}
+	return nil
 }
 
-func extractRequestToken(r *http.Request) string {
+func extractHeaderCredential(r *http.Request) (tok string, fromAPIKeyHdr bool) {
+	if r == nil {
+		return "", false
+	}
+	if x := strings.TrimSpace(r.Header.Get("X-API-Key")); x != "" {
+		return x, true
+	}
+	if authz := strings.TrimSpace(r.Header.Get("Authorization")); strings.HasPrefix(strings.ToLower(authz), "bearer ") {
+		return strings.TrimSpace(authz[7:]), false
+	}
+	return "", false
+}
+
+func extractCookieToken(r *http.Request) string {
 	if r == nil {
 		return ""
 	}
 	if c, err := r.Cookie(SessionCookieName); err == nil && strings.TrimSpace(c.Value) != "" {
 		return strings.TrimSpace(c.Value)
 	}
-	if authz := strings.TrimSpace(r.Header.Get("Authorization")); strings.HasPrefix(strings.ToLower(authz), "bearer ") {
-		return strings.TrimSpace(authz[7:])
-	}
 	return ""
+}
+
+func extractRequestToken(r *http.Request) string {
+	if tok := extractCookieToken(r); tok != "" {
+		return tok
+	}
+	tok, _ := extractHeaderCredential(r)
+	return tok
 }
 
 func normalizeEmail(raw string) string {

@@ -53,29 +53,36 @@ func (s *Server) Handler() http.Handler {
 
 func (s *Server) routes() {
 	s.mux.HandleFunc("GET /api/v1/health", s.handleHealth)
+	s.mux.HandleFunc("GET /api/v1/openapi.json", s.handleOpenAPI)
+	s.mux.HandleFunc("GET /api/v1/agent-guide", s.handleAgentGuide)
 	s.mux.HandleFunc("GET /api/v1/auth/session", s.handleAuthSession)
 	s.mux.HandleFunc("POST /api/v1/auth/send-code", s.handleAuthSendCode)
 	s.mux.HandleFunc("POST /api/v1/auth/verify-code", s.handleAuthVerifyCode)
 	s.mux.HandleFunc("GET /api/v1/auth/verify", s.handleAuthVerifyMagic)
 	s.mux.HandleFunc("POST /api/v1/auth/logout", s.handleAuthLogout)
 	s.mux.HandleFunc("POST /api/v1/auth/refresh", s.handleAuthRefresh)
+	s.mux.HandleFunc("GET /api/v1/auth/keys", s.requireWrite(s.handleListAPIKeys))
+	s.mux.HandleFunc("POST /api/v1/auth/keys", s.requireWriteCtx(s.handleCreateAPIKey))
+	s.mux.HandleFunc("DELETE /api/v1/auth/keys/{id}", s.requireWrite(s.handleRevokeAPIKey))
 
-	s.mux.HandleFunc("GET /api/v1/overview", s.requireAuth(s.handleOverview))
-	s.mux.HandleFunc("GET /api/v1/nodes", s.requireAuth(s.handleNodes))
-	s.mux.HandleFunc("POST /api/v1/nodes/provision", s.requireAuth(s.handleProvision))
-	s.mux.HandleFunc("POST /api/v1/nodes/{id}/action", s.requireAuth(s.handleNodeAction))
-	s.mux.HandleFunc("GET /api/v1/pools/stock", s.requireAuth(s.handlePoolsStock))
-	s.mux.HandleFunc("GET /api/v1/slots", s.requireAuth(s.handleGetSlots))
-	s.mux.HandleFunc("PUT /api/v1/slots", s.requireAuth(s.handlePutSlots))
-	s.mux.HandleFunc("POST /api/v1/reconcile", s.requireAuth(s.handleReconcile))
-	s.mux.HandleFunc("GET /api/v1/tailscale/devices", s.requireAuth(s.handleTailscaleDevices))
-	s.mux.HandleFunc("POST /api/v1/tailscale/bootstrap-preview", s.requireAuth(s.handleBootstrapPreview))
-	s.mux.HandleFunc("GET /api/v1/providers/auth", s.requireAuth(s.handleProvidersAuth))
-	s.mux.HandleFunc("POST /api/v1/providers/colab/auth/start", s.requireAuth(s.handleColabAuthStart))
-	s.mux.HandleFunc("POST /api/v1/providers/colab/auth/complete", s.requireAuth(s.handleColabAuthComplete))
-	s.mux.HandleFunc("PUT /api/v1/providers/credentials", s.requireAuth(s.handleUpdateCredentials))
-	s.mux.HandleFunc("GET /api/v1/events/recent", s.requireAuth(s.handleRecentEvents))
-	s.mux.HandleFunc("GET /api/v1/events", s.requireAuth(s.handleSSEEvents))
+	s.mux.HandleFunc("GET /api/v1/overview", s.requireRead(s.handleOverview))
+	s.mux.HandleFunc("GET /api/v1/nodes", s.requireRead(s.handleNodes))
+	s.mux.HandleFunc("GET /api/v1/nodes/{id}", s.requireRead(s.handleNodeGet))
+	s.mux.HandleFunc("POST /api/v1/nodes/provision", s.requireWrite(s.handleProvision))
+	s.mux.HandleFunc("POST /api/v1/nodes/{id}/action", s.requireWrite(s.handleNodeAction))
+	s.mux.HandleFunc("DELETE /api/v1/nodes/{id}", s.requireWrite(s.handleNodeDelete))
+	s.mux.HandleFunc("GET /api/v1/pools/stock", s.requireRead(s.handlePoolsStock))
+	s.mux.HandleFunc("GET /api/v1/slots", s.requireRead(s.handleGetSlots))
+	s.mux.HandleFunc("PUT /api/v1/slots", s.requireWrite(s.handlePutSlots))
+	s.mux.HandleFunc("POST /api/v1/reconcile", s.requireWrite(s.handleReconcile))
+	s.mux.HandleFunc("GET /api/v1/tailscale/devices", s.requireRead(s.handleTailscaleDevices))
+	s.mux.HandleFunc("POST /api/v1/tailscale/bootstrap-preview", s.requireWrite(s.handleBootstrapPreview))
+	s.mux.HandleFunc("GET /api/v1/providers/auth", s.requireRead(s.handleProvidersAuth))
+	s.mux.HandleFunc("POST /api/v1/providers/colab/auth/start", s.requireWrite(s.handleColabAuthStart))
+	s.mux.HandleFunc("POST /api/v1/providers/colab/auth/complete", s.requireWrite(s.handleColabAuthComplete))
+	s.mux.HandleFunc("PUT /api/v1/providers/credentials", s.requireWrite(s.handleUpdateCredentials))
+	s.mux.HandleFunc("GET /api/v1/events/recent", s.requireRead(s.handleRecentEvents))
+	s.mux.HandleFunc("GET /api/v1/events", s.requireRead(s.handleSSEEvents))
 
 	if s.webDir != "" {
 		s.mux.HandleFunc("GET /", s.handleStaticSPA)
@@ -92,13 +99,33 @@ func isSecureRequest(r *http.Request) bool {
 	return strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https")
 }
 
-func (s *Server) requireAuth(next http.HandlerFunc) http.HandlerFunc {
+func (s *Server) requireRead(next http.HandlerFunc) http.HandlerFunc {
+	return s.requireAuthCtx(false, func(w http.ResponseWriter, r *http.Request, _ auth.SessionStatus) {
+		next(w, r)
+	})
+}
+
+func (s *Server) requireWrite(next http.HandlerFunc) http.HandlerFunc {
+	return s.requireAuthCtx(true, func(w http.ResponseWriter, r *http.Request, _ auth.SessionStatus) {
+		next(w, r)
+	})
+}
+
+func (s *Server) requireWriteCtx(next func(http.ResponseWriter, *http.Request, auth.SessionStatus)) http.HandlerFunc {
+	return s.requireAuthCtx(true, next)
+}
+
+func (s *Server) requireAuthCtx(requireWrite bool, next func(http.ResponseWriter, *http.Request, auth.SessionStatus)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if s.auth == nil || !s.auth.Enabled() {
-			next(w, r)
+		if s.auth == nil {
+			next(w, r, auth.SessionStatus{Authenticated: true, AuthMethod: "none", Scope: auth.ScopeFull})
 			return
 		}
 		st := s.auth.CheckRequest(r)
+		if !s.auth.Enabled() && st.AuthMethod == "" {
+			next(w, r, auth.SessionStatus{Authenticated: true, AuthMethod: "none", Scope: auth.ScopeFull})
+			return
+		}
 		if !st.Authenticated {
 			code := "unauthenticated"
 			if st.SessionExpired {
@@ -113,10 +140,18 @@ func (s *Server) requireAuth(next http.HandlerFunc) http.HandlerFunc {
 			})
 			return
 		}
+		if requireWrite && st.Scope == auth.ScopeRead {
+			writeJSON(w, http.StatusForbidden, map[string]any{
+				"ok":    false,
+				"error": "insufficient scope: full access required",
+				"code":  "insufficient_scope",
+			})
+			return
+		}
 		if st.RefreshedToken != "" {
 			http.SetCookie(w, s.auth.SessionCookie(st.RefreshedToken, isSecureRequest(r)))
 		}
-		next(w, r)
+		next(w, r, st)
 	}
 }
 
@@ -240,6 +275,53 @@ func (s *Server) handleAuthRefresh(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, st)
 }
 
+func (s *Server) handleListAPIKeys(w http.ResponseWriter, _ *http.Request) {
+	if s.auth == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"keys": []auth.APIKey{}})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"keys": s.auth.ListAPIKeys()})
+}
+
+func (s *Server) handleCreateAPIKey(w http.ResponseWriter, r *http.Request, st auth.SessionStatus) {
+	if s.auth == nil {
+		writeError(w, http.StatusBadRequest, "authentication manager not initialized")
+		return
+	}
+	var req auth.CreateAPIKeyRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON body: "+err.Error())
+		return
+	}
+	createdBy := "local"
+	if st.User != nil && st.User.Email != "" {
+		createdBy = st.User.Email
+	}
+	res, err := s.auth.CreateAPIKey(req, createdBy)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, res)
+}
+
+func (s *Server) handleRevokeAPIKey(w http.ResponseWriter, r *http.Request) {
+	if s.auth == nil {
+		writeError(w, http.StatusBadRequest, "authentication manager not initialized")
+		return
+	}
+	id := r.PathValue("id")
+	if err := s.auth.RevokeAPIKey(id); err != nil {
+		status := http.StatusBadRequest
+		if errors.Is(err, auth.ErrAPIKeyNotFound) {
+			status = http.StatusNotFound
+		}
+		writeError(w, status, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
 func (s *Server) handleProvidersAuth(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, s.svc.ProvidersAuthStatus(r.Context()))
 }
@@ -315,6 +397,33 @@ func (s *Server) handleNodes(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"nodes": s.svc.Nodes(r.Context()),
 	})
+}
+
+func (s *Server) handleNodeGet(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	n, ok := s.svc.NodeByID(r.Context(), id)
+	if !ok {
+		writeError(w, http.StatusNotFound, fmt.Sprintf("node %q not found", id))
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":   true,
+		"node": n,
+	})
+}
+
+func (s *Server) handleNodeDelete(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	res, err := s.svc.NodeAction(r.Context(), id, "safe_release")
+	if err != nil {
+		status := http.StatusBadRequest
+		if strings.Contains(err.Error(), "not found") {
+			status = http.StatusNotFound
+		}
+		writeError(w, status, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
 }
 
 func (s *Server) handleProvision(w http.ResponseWriter, r *http.Request) {
@@ -515,7 +624,7 @@ func withCORS(next http.Handler) http.Handler {
 			w.Header().Set("Access-Control-Allow-Origin", "*")
 		}
 		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
-		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization")
+		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-API-Key")
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)
 			return

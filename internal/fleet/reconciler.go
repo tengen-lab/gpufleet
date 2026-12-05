@@ -435,6 +435,17 @@ func (s *Service) Nodes(ctx context.Context) []Node {
 	return out
 }
 
+// NodeByID looks up a single tracked or live node by its canonical fleet ID.
+func (s *Service) NodeByID(ctx context.Context, id string) (Node, bool) {
+	nodes := s.Nodes(ctx)
+	for _, n := range nodes {
+		if n.ID == id {
+			return n, true
+		}
+	}
+	return Node{}, false
+}
+
 func (s *Service) handleColabAuthExpired(err error) {
 	if err == nil {
 		return

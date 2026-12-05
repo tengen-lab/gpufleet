@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"regexp"
 	"strings"
 	"testing"
@@ -173,5 +174,104 @@ func TestExpiredSessionDetectionAndSlidingRenewal(t *testing.T) {
 	stBad := mgr.CheckRequest(reqBad)
 	if stBad.Authenticated || stBad.SessionExpired {
 		t.Fatalf("forged token must not be marked SessionExpired: %+v", stBad)
+	}
+}
+
+func TestAPIKeysManagedPersistenceScopesExpiryAndRevoke(t *testing.T) {
+	now := time.Unix(1700000000, 0).UTC()
+	statePath := t.TempDir() + "/auth.state.json"
+
+	mgr, err := NewManager(ManagerConfig{
+		Enabled:   true,
+		StatePath: statePath,
+		Secret:    "unit-test-secret-key-32-chars-minimum",
+		StaticAPIKeys: []StaticKeySpec{
+			{Name: "ci-ro", Token: "env_readonly_tok_123", Scope: ScopeRead},
+		},
+		NowFunc: func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Mint managed keys with both full and expiring read scopes.
+	fullRes, err := mgr.CreateAPIKey(CreateAPIKeyRequest{Name: "claude-code", Scope: ScopeFull}, "admin@tengen.test")
+	if err != nil {
+		t.Fatalf("CreateAPIKey full: %v", err)
+	}
+	if !strings.HasPrefix(fullRes.Token, "gpf_") || fullRes.Key.Scope != ScopeFull || fullRes.Key.Source != "managed" {
+		t.Fatalf("unexpected fullRes: %+v", fullRes)
+	}
+
+	roRes, err := mgr.CreateAPIKey(CreateAPIKeyRequest{Name: "monitor-bot", Scope: ScopeRead, TTLDays: 1}, "admin@tengen.test")
+	if err != nil {
+		t.Fatalf("CreateAPIKey read: %v", err)
+	}
+
+	// Persisted auth state must never store plaintext tokens.
+	stateBytes, err := os.ReadFile(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(stateBytes), fullRes.Token) || strings.Contains(string(stateBytes), roRes.Token) || strings.Contains(string(stateBytes), "env_readonly_tok_123") {
+		t.Fatalf("plaintext API token leaked in %s", statePath)
+	}
+
+	// Reload manager from disk and verify keys survive restart.
+	mgr2, err := NewManager(ManagerConfig{
+		Enabled:   true,
+		StatePath: statePath,
+		Secret:    "unit-test-secret-key-32-chars-minimum",
+		StaticAPIKeys: []StaticKeySpec{
+			{Name: "ci-ro", Token: "env_readonly_tok_123", Scope: ScopeRead},
+		},
+		NowFunc: func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Check X-API-Key static read key.
+	reqEnv := httptest.NewRequest(http.MethodGet, "/api/v1/overview", nil)
+	reqEnv.Header.Set("X-API-Key", "env_readonly_tok_123")
+	stEnv := mgr2.CheckRequest(reqEnv)
+	if !stEnv.Authenticated || stEnv.AuthMethod != "api_key" || stEnv.Scope != ScopeRead {
+		t.Fatalf("expected static env key authenticated read scope, got %+v", stEnv)
+	}
+
+	// Static key cannot be revoked via API.
+	if err := mgr2.RevokeAPIKey(stEnv.KeyID); !errors.Is(err, ErrStaticKeyImmutable) {
+		t.Fatalf("expected ErrStaticKeyImmutable, got %v", err)
+	}
+
+	// Check Bearer managed full key even if an expired browser cookie is also present.
+	reqFull := httptest.NewRequest(http.MethodPost, "/api/v1/reconcile", nil)
+	reqFull.Header.Set("Authorization", "Bearer "+fullRes.Token)
+	reqFull.AddCookie(&http.Cookie{Name: SessionCookieName, Value: "bogus.cookie"})
+	stFull := mgr2.CheckRequest(reqFull)
+	if !stFull.Authenticated || stFull.Scope != ScopeFull || stFull.SessionExpired {
+		t.Fatalf("expected full API key authenticated, got %+v", stFull)
+	}
+
+	// Expire the 1-day read key -> rejected cleanly without triggering browser SessionExpired.
+	now = now.Add(25 * time.Hour)
+	reqExp := httptest.NewRequest(http.MethodGet, "/api/v1/overview", nil)
+	reqExp.Header.Set("Authorization", "Bearer "+roRes.Token)
+	stExp := mgr2.CheckRequest(reqExp)
+	if stExp.Authenticated || stExp.SessionExpired {
+		t.Fatalf("expired API key must be unauthenticated without SessionExpired: %+v", stExp)
+	}
+
+	// Revoke full key -> rejected cleanly and omitted from ListAPIKeys.
+	if err := mgr2.RevokeAPIKey(fullRes.Key.ID); err != nil {
+		t.Fatalf("RevokeAPIKey: %v", err)
+	}
+	stRevoked := mgr2.CheckRequest(reqFull)
+	if stRevoked.Authenticated || stRevoked.SessionExpired {
+		t.Fatalf("revoked API key must fail without SessionExpired: %+v", stRevoked)
+	}
+	keys := mgr2.ListAPIKeys()
+	if len(keys) != 1 || keys[0].Source != "env" {
+		t.Fatalf("expected only static env key left, got %+v", keys)
 	}
 }
