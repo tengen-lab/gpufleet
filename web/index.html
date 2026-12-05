@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="light dark" />
+    <title>gpufleet · 多云 GPU 调度台</title>
+    <meta name="description" content="gpufleet 控制台：Colab 窗口猎手与保活、AutoDL 库存与安全释放、Tailscale 自动组网。" />
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 22 30'%3E%3Crect width='22' height='30' fill='%23111213'/%3E%3Crect x='2' y='2' width='8' height='6' fill='%234ED18A'/%3E%3Crect x='2' y='12' width='8' height='6' fill='%234ED18A'/%3E%3Crect x='12' y='12' width='8' height='6' fill='%234ED18A'/%3E%3Crect x='2' y='22' width='8' height='6' fill='%234ED18A'/%3E%3C/svg%3E" />
+    <script>
+      // 首帧前套用配色，避免闪烁
+      (function () {
+        try {
+          var t = localStorage.getItem("gpufleet-theme");
+          if (t === "light" || t === "dark") document.documentElement.dataset.theme = t;
+        } catch (e) {}
+      })();
+    </script>
+  </head>
+  <body>
+    <div id="root"></div>
+    <noscript>gpufleet 控制台需要 JavaScript。</noscript>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>
