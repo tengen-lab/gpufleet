@@ -115,6 +115,7 @@ func NewService(deps ServiceDeps) *Service {
 		post503WaitFn: waitFn,
 		startedAt:     nowFn(),
 		nodes:         make(map[string]*Node),
+		slots:         make([]SlotSpec, 0, len(deps.Config.Slots)),
 	}
 	if s.colabCLI != nil {
 		s.keepalive = colab.NewKeepaliveSupervisor(s.colabCLI, colab.KeepaliveConfig{
@@ -200,7 +201,7 @@ func (s *Service) saveState() {
 	}
 	s.mu.RLock()
 	st := persistedState{
-		Slots: append([]SlotSpec(nil), s.slots...),
+		Slots: cloneSliceNonNil(s.slots),
 		Nodes: make(map[string]Node, len(s.nodes)),
 	}
 	for k, n := range s.nodes {
@@ -238,6 +239,10 @@ func (s *Service) loadState() error {
 	}
 	s.mu.Lock()
 	if len(s.slots) == 0 && len(st.Slots) > 0 {
+		for i := range st.Slots {
+			st.Slots[i].Candidates = nonNilSlice(st.Slots[i].Candidates)
+			st.Slots[i].AssignedNodeIDs = nonNilSlice(st.Slots[i].AssignedNodeIDs)
+		}
 		s.slots = st.Slots
 	}
 	for k, n := range st.Nodes {
@@ -571,8 +576,8 @@ func (s *Service) PoolsStock(ctx context.Context, regions []string) (PoolsStockR
 	nowStr := utcISO(s.nowFn())
 	if s.demoMode {
 		s.mu.RLock()
-		stock := append([]StockEntry(nil), s.demoStock...)
-		probes := append([]ColabProbeEntry(nil), s.demoProbes...)
+		stock := cloneSliceNonNil(s.demoStock)
+		probes := cloneSliceNonNil(s.demoProbes)
 		s.mu.RUnlock()
 		if len(regions) > 0 {
 			allow := make(map[string]bool, len(regions))
@@ -595,7 +600,7 @@ func (s *Service) PoolsStock(ctx context.Context, regions []string) (PoolsStockR
 	}
 
 	ad, _ := s.providers()
-	var outAutoDL []StockEntry
+	outAutoDL := make([]StockEntry, 0)
 	if ad != nil && ad.Configured() {
 		if len(regions) == 0 {
 			regions = s.cfg.AutoDL.DefaultRegions
@@ -642,6 +647,10 @@ func (s *Service) Slots() []SlotSpec {
 	defer s.mu.RUnlock()
 	out := make([]SlotSpec, len(s.slots))
 	copy(out, s.slots)
+	for i := range out {
+		out[i].Candidates = cloneSliceNonNil(out[i].Candidates)
+		out[i].AssignedNodeIDs = cloneSliceNonNil(out[i].AssignedNodeIDs)
+	}
 	return out
 }
 
@@ -653,15 +662,14 @@ func (s *Service) PutSlots(slots []SlotSpec) []SlotSpec {
 		if sl.TargetCount <= 0 {
 			sl.TargetCount = 1
 		}
-		if sl.AssignedNodeIDs == nil {
-			sl.AssignedNodeIDs = []string{}
-		}
+		sl.Candidates = nonNilSlice(sl.Candidates)
+		sl.AssignedNodeIDs = nonNilSlice(sl.AssignedNodeIDs)
 		if sl.State == "" {
 			sl.State = "hunting"
 		}
 		s.slots[i] = sl
 	}
-	out := append([]SlotSpec(nil), s.slots...)
+	out := cloneSliceNonNil(s.slots)
 	s.mu.Unlock()
 	s.saveState()
 	s.events.Publish("slots_updated", "system", "", "", "info", fmt.Sprintf("Updated %d desired slot definitions", len(out)), "")
@@ -673,7 +681,7 @@ func (s *Service) TailscaleDevices(ctx context.Context) ([]TailscaleDeviceView, 
 	if s.demoMode {
 		s.mu.RLock()
 		defer s.mu.RUnlock()
-		var out []TailscaleDeviceView
+		out := make([]TailscaleDeviceView, 0)
 		for _, n := range s.nodes {
 			if n != nil && n.Tailscale.Enabled {
 				out = append(out, TailscaleDeviceView{
@@ -711,8 +719,8 @@ func (s *Service) TailscaleDevices(ctx context.Context) ([]TailscaleDeviceView, 
 			Name:          d.Name,
 			Hostname:      d.Hostname,
 			IP:            d.PrimaryIPv4(),
-			Addresses:     d.Addresses,
-			Tags:          d.Tags,
+			Addresses:     nonNilSlice(d.Addresses),
+			Tags:          nonNilSlice(d.Tags),
 			Authorized:    d.Authorized,
 			Ephemeral:     d.IsEphemeral,
 			Online:        d.ConnectedToCP,
@@ -1265,7 +1273,7 @@ func (s *Service) NodeAction(ctx context.Context, nodeID string, action string) 
 		return ActionResponse{OK: true, Action: action, Node: &nodeCopy, Steps: []string{"power_on requested"}}, nil
 
 	case "safe_release":
-		var steps []string
+		steps := make([]string, 0)
 		if nodeCopy.Provider == "autodl" {
 			if ad == nil {
 				return ActionResponse{}, fmt.Errorf("autodl client unavailable")
@@ -1396,7 +1404,7 @@ func (s *Service) nodeActionDemo(nodeID string, n Node, action string) (ActionRe
 
 func (s *Service) detachNodeFromSlotsLocked(nodeID string) {
 	for i := range s.slots {
-		filtered := s.slots[i].AssignedNodeIDs[:0]
+		filtered := make([]string, 0, len(s.slots[i].AssignedNodeIDs))
 		for _, id := range s.slots[i].AssignedNodeIDs {
 			if id != nodeID {
 				filtered = append(filtered, id)
@@ -1448,9 +1456,9 @@ func (s *Service) Reconcile(ctx context.Context) ReconcileResult {
 		_ = s.syncLiveNodes(ctx)
 	}
 
-	var actions []string
+	actions := make([]string, 0)
 	s.mu.Lock()
-	slots := append([]SlotSpec(nil), s.slots...)
+	slots := cloneSliceNonNil(s.slots)
 	s.mu.Unlock()
 
 	sort.SliceStable(slots, func(i, j int) bool {
@@ -1498,7 +1506,7 @@ func (s *Service) Reconcile(ctx context.Context) ReconcileResult {
 	reservedUnsatisfied := 0
 	for idx, sl := range slots {
 		s.mu.RLock()
-		var validIDs []string
+		validIDs := make([]string, 0)
 		seen := make(map[string]bool)
 		for _, nid := range sl.AssignedNodeIDs {
 			if n := s.nodes[nid]; n != nil && (n.Status == "running" || n.Status == "starting") {
@@ -1514,6 +1522,7 @@ func (s *Service) Reconcile(ctx context.Context) ReconcileResult {
 		}
 		s.mu.RUnlock()
 
+		sl.Candidates = nonNilSlice(sl.Candidates)
 		sl.AssignedNodeIDs = validIDs
 		if len(validIDs) >= max(1, sl.TargetCount) {
 			sl.State = "satisfied"

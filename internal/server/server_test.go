@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -196,5 +197,83 @@ func TestAuthMiddlewareOTPVerifyExpiredModalAndProviderReauth(t *testing.T) {
 	expResp.Body.Close()
 	if expResp.StatusCode != http.StatusUnauthorized || expBody["session_expired"] != true || expBody["expired_email"] != "zhiyue@tengen.test" {
 		t.Fatalf("expected 401 session_expired payload, got status=%d body=%+v", expResp.StatusCode, expBody)
+	}
+}
+
+func TestEmptyStateResponsesNeverSerializeNullSlices(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.StateFile = ""
+	cfg.Slots = nil
+
+	svc := fleet.NewService(fleet.ServiceDeps{Config: cfg, DemoMode: false})
+	srv := New(svc, "", cfg.Tailscale.DefaultTags)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	readBody := func(method, path, body string) (int, string) {
+		t.Helper()
+		var rdr io.Reader
+		if body != "" {
+			rdr = strings.NewReader(body)
+		}
+		req, err := http.NewRequest(method, ts.URL+path, rdr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		raw, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp.StatusCode, string(raw)
+	}
+
+	checks := []struct {
+		method   string
+		path     string
+		wantSub  []string
+	}{
+		{http.MethodGet, "/api/v1/nodes", []string{`"nodes":[]`}},
+		{http.MethodGet, "/api/v1/slots", []string{`"slots":[]`}},
+		{http.MethodGet, "/api/v1/pools/stock", []string{`"autodl_stock":[]`, `"colab_probes":[]`}},
+		{http.MethodPost, "/api/v1/reconcile", []string{`"actions":[]`}},
+		{http.MethodGet, "/api/v1/tailscale/devices", []string{`"devices":[]`}},
+		{http.MethodGet, "/api/v1/events/recent", []string{`"events":[]`}},
+	}
+	for _, c := range checks {
+		status, raw := readBody(c.method, c.path, "")
+		if status != http.StatusOK {
+			t.Fatalf("%s %s status=%d raw=%s", c.method, c.path, status, raw)
+		}
+		if strings.Contains(raw, ":null") {
+			t.Fatalf("%s %s leaked null in JSON: %s", c.method, c.path, raw)
+		}
+		for _, want := range c.wantSub {
+			if !strings.Contains(raw, want) {
+				t.Fatalf("%s %s missing %s in JSON: %s", c.method, c.path, want, raw)
+			}
+		}
+	}
+
+	st, putRaw := readBody(http.MethodPut, "/api/v1/slots", `{"slots":[{"id":"s1","role":"actor","target_count":1}]}`)
+	if st != http.StatusOK || !strings.Contains(putRaw, `"candidates":[]`) || !strings.Contains(putRaw, `"assigned_node_ids":[]`) || strings.Contains(putRaw, ":null") {
+		t.Fatalf("PUT /api/v1/slots unexpected status=%d raw=%s", st, putRaw)
+	}
+
+	st, recRaw := readBody(http.MethodPost, "/api/v1/reconcile", "")
+	if st != http.StatusOK || !strings.Contains(recRaw, `"actions":[]`) || strings.Contains(recRaw, ":null") {
+		t.Fatalf("POST /api/v1/reconcile after PUT unexpected status=%d raw=%s", st, recRaw)
+	}
+
+	st, slotsRaw := readBody(http.MethodGet, "/api/v1/slots", "")
+	if st != http.StatusOK || !strings.Contains(slotsRaw, `"candidates":[]`) || !strings.Contains(slotsRaw, `"assigned_node_ids":[]`) || strings.Contains(slotsRaw, ":null") {
+		t.Fatalf("GET /api/v1/slots after Reconcile unexpected status=%d raw=%s", st, slotsRaw)
 	}
 }

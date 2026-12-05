@@ -286,7 +286,7 @@ func (c *CLIClient) Sessions(ctx context.Context) ([]SessionInfo, error) {
 	if err != nil {
 		return nil, fmt.Errorf("colab sessions failed: %w (%s)", err, combined)
 	}
-	var sessions []SessionInfo
+	sessions := make([]SessionInfo, 0)
 	for _, line := range strings.Split(stdout, "\n") {
 		trim := strings.TrimSpace(line)
 		m := sessionRe.FindStringSubmatch(trim)

@@ -281,3 +281,16 @@ type FleetEvent struct {
 func utcISO(t time.Time) string {
 	return t.UTC().Format(time.RFC3339)
 }
+
+func nonNilSlice[T any](xs []T) []T {
+	if xs == nil {
+		return []T{}
+	}
+	return xs
+}
+
+func cloneSliceNonNil[T any](xs []T) []T {
+	out := make([]T, len(xs))
+	copy(out, xs)
+	return out
+}

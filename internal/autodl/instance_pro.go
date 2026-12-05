@@ -70,12 +70,15 @@ func (c *Client) ListInstancesPro(ctx context.Context, pageIndex, pageSize int) 
 		PageIndex: pageIndex,
 		PageSize:  pageSize,
 	}, &res)
+	if err == nil && res.List == nil {
+		res.List = []InstanceProSummary{}
+	}
 	return res.List, res.ResultTotal, err
 }
 
 // ListAllInstancesPro paginates all unreleased Instance Pro containers.
 func (c *Client) ListAllInstancesPro(ctx context.Context) ([]InstanceProSummary, error) {
-	var all []InstanceProSummary
+	all := make([]InstanceProSummary, 0)
 	for page := 1; ; page++ {
 		items, _, err := c.ListInstancesPro(ctx, page, 50)
 		if err != nil {
@@ -133,7 +136,7 @@ func (c *Client) SafeReleaseInstancePro(ctx context.Context, instanceUUID string
 	if pollInterval <= 0 {
 		pollInterval = 2 * time.Second
 	}
-	var steps []string
+	steps := make([]string, 0)
 	record := func(step string) {
 		steps = append(steps, step)
 		if onStep != nil {

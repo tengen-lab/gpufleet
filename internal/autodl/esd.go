@@ -26,6 +26,9 @@ func (c *Client) ListESDPrivateImages(ctx context.Context, pageIndex, pageSize, 
 		PageSize:  pageSize,
 		Offset:    offset,
 	}, &res)
+	if err == nil && res.List == nil {
+		res.List = []PrivateImageESD{}
+	}
 	return res.List, err
 }
 
@@ -80,6 +83,9 @@ func (c *Client) ListDeployments(ctx context.Context, pageIndex, pageSize int, n
 	}
 	var res pagedList[Deployment]
 	err := c.doJSON(ctx, http.MethodPost, "/api/v1/dev/deployment/list", nil, body, &res)
+	if err == nil && res.List == nil {
+		res.List = []Deployment{}
+	}
 	return res.List, err
 }
 
@@ -102,6 +108,9 @@ func (c *Client) ListDeploymentContainers(ctx context.Context, deploymentUUID st
 	}
 	var res pagedList[DeploymentContainer]
 	err := c.doJSON(ctx, http.MethodPost, "/api/v1/dev/deployment/container/list", nil, body, &res)
+	if err == nil && res.List == nil {
+		res.List = []DeploymentContainer{}
+	}
 	return res.List, err
 }
 
@@ -122,6 +131,9 @@ func (c *Client) ListContainerEvents(ctx context.Context, deploymentUUID, contai
 	}
 	var res pagedList[ContainerEvent]
 	err := c.doJSON(ctx, http.MethodPost, "/api/v1/dev/deployment/container/event/list", nil, body, &res)
+	if err == nil && res.List == nil {
+		res.List = []ContainerEvent{}
+	}
 	return res.List, err
 }
 
@@ -177,8 +189,11 @@ func (c *Client) AddBlacklist(ctx context.Context, containerUUID string, expireM
 
 // ListBlacklists retrieves currently active scheduling blacklists.
 func (c *Client) ListBlacklists(ctx context.Context) ([]BlacklistEntry, error) {
-	var list []BlacklistEntry
+	list := make([]BlacklistEntry, 0)
 	err := c.doJSON(ctx, http.MethodGet, "/api/v1/dev/deployment/blacklist", nil, nil, &list)
+	if err == nil && list == nil {
+		list = []BlacklistEntry{}
+	}
 	return list, err
 }
 
@@ -208,7 +223,7 @@ func (c *Client) GetRegionGPUStock(ctx context.Context, req RegionGPUStockReques
 		CPUArch     string `json:"cpu_arch"`
 	}
 
-	var out []GPUStockItem
+	out := make([]GPUStockItem, 0)
 	for _, entry := range rawEntries {
 		for model, payload := range entry {
 			var v rawStockVal
@@ -263,7 +278,7 @@ func (c *Client) ScanRegionsStock(ctx context.Context, regions []string, baseFil
 	wg.Wait()
 	close(ch)
 
-	var all []GPUStockItem
+	all := make([]GPUStockItem, 0)
 	var firstErr error
 	for res := range ch {
 		if res.err != nil {

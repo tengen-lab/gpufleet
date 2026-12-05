@@ -16,6 +16,8 @@
 
 ## 2. REST API（Prefix: `/api/v1`）
 
+> 契约约定：所有接口返回的列表 / 数组字段在空状态时统一序列化为 `[]`，绝不返回 `null`。
+
 ### 2.1 `GET /api/v1/health`
 
 ```json

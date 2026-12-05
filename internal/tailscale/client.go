@@ -273,6 +273,17 @@ func (c *Client) ListDevices(ctx context.Context) ([]Device, error) {
 	if err := c.doAuthedJSON(ctx, http.MethodGet, path, nil, &resp); err != nil {
 		return nil, err
 	}
+	if resp.Devices == nil {
+		return []Device{}, nil
+	}
+	for i := range resp.Devices {
+		if resp.Devices[i].Addresses == nil {
+			resp.Devices[i].Addresses = []string{}
+		}
+		if resp.Devices[i].Tags == nil {
+			resp.Devices[i].Tags = []string{}
+		}
+	}
 	return resp.Devices, nil
 }
 
