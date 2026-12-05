@@ -243,6 +243,10 @@ export interface AuthSession {
   expires_at: string;
   resend_configured: boolean;
   demo_mode: boolean;
+  /** 本次请求的鉴权方式（新后端才返回）。 */
+  auth_method?: "session" | "api_key" | "none" | string;
+  scope?: ApiKeyScope;
+  key_id?: string;
 }
 
 export interface SendCodeResponse {
@@ -271,6 +275,40 @@ export interface ColabAuthStart {
   ok: boolean;
   status: string;
   auth_url: string;
+}
+
+// ---------------------------------------------------------------- Agent API Keys（契约 2.13）
+
+export type ApiKeyScope = "full" | "read" | string;
+
+export interface ApiKeyItem {
+  id: string;
+  name: string;
+  /** 只有前若干位，如 gpf_9f3c1e2a... */
+  prefix: string;
+  scope: ApiKeyScope;
+  /** managed = 持久化签发，可吊销；env = 环境变量静态 Key，不可通过 API 吊销 */
+  source: "managed" | "env" | string;
+  created_by: string;
+  created_at: string;
+  /** 空串 = 永不过期 */
+  expires_at: string;
+  /** 空串 = 从未使用 */
+  last_used_at: string;
+}
+
+export interface CreateApiKeyRequest {
+  name: string;
+  scope?: ApiKeyScope;
+  /** 0 = 永不过期 */
+  ttl_days?: number;
+}
+
+export interface CreateApiKeyResponse {
+  ok: boolean;
+  /** 明文只在签发时返回这一次 */
+  token: string;
+  key: ApiKeyItem;
 }
 
 export interface CredentialsUpdate {
@@ -305,6 +343,9 @@ export interface FleetApi {
   colabAuthStart(force: boolean): Promise<ColabAuthStart>;
   colabAuthComplete(code: string): Promise<{ ok: boolean; balance_cu: number }>;
   putCredentials(c: CredentialsUpdate): Promise<void>;
+  apiKeys(): Promise<ApiKeyItem[]>;
+  createApiKey(req: CreateApiKeyRequest): Promise<CreateApiKeyResponse>;
+  revokeApiKey(id: string): Promise<void>;
   /** 释放模拟器计时器等资源。 */
   dispose?(): void;
 }

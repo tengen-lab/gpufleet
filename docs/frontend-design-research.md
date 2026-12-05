@@ -94,6 +94,7 @@
 | 节点检视器 | `POST /nodes/{id}/action` | Tailscale 面板（100.x IP、主机名、userspace 模式、DERP 中继、在线灯、设备标签）；接入命令一键复制（AutoDL `ssh_command`、root 密码按住显示、`colab exec`、经 tailnet 的 ssh 与容器内 SOCKS5 代理）；动作按钮按状态启用；**AutoDL 安全释放步进器** `running → power_off → shutting_down → shutdown → releasing → released`；下方一条带锁的红色虚线代表“直接 release”，到达 shutdown 后锁打开、线变绿色实线，规则写在悬停提示里 |
 | 登录 / 原位续期 | `GET /auth/session`、`POST /auth/send-code`、`POST /auth/verify-code`、`POST /auth/logout` | 首次未登录：网格底上的一块居中铭牌，邮箱 → 发码（60s 冷却读秒）→ 6 格验证码，输满 6 位自动提交；后端返回 `demo_code` 时出现琥珀虚线框，一点即填。会话过期（`/auth/session` 或任一接口 401 且 `session_expired`）：只叠加半透明灰化遮罩和一块琥珀顶线的续期铭牌，预填 `expired_email`；底下的工作区、打开的抽屉和未保存草稿都不卸载，续期成功后重新拉取并重连 SSE |
 | 凭据与登录抽屉 | `GET /providers/auth`、`POST /providers/colab/auth/start`、`…/complete`、`PUT /providers/credentials` | Colab OAuth 画成 1→2→3 三格步骤：生成链接并打开 Google 授权页 → 粘贴 authorization code 提交 → 显示刷新后的 CU 余额；AutoDL Token、Tailscale OAuth 用密码框轮换，提交瞬间清空，不回显。Colab 授权过期时，顶栏下方和猎手面板顶部各出现一条琥珀告警条与“重新授权 Colab” |
+| Agent API Keys（凭据抽屉内，SESSION 之后） | `GET/POST /auth/keys`、`DELETE /auth/keys/{id}`、`/agent-guide`、`/openapi.json` | 打开抽屉时拉取名册；签发表单 = 名称 + `FULL / READ` 分段钮 + `永久 / 30 天 / 90 天` 分段钮。签发成功后出现一块琥珀左粗边的“仅显示一次”框，三行可选中、可复制：裸 Token、`curl -H 'Authorization: Bearer …' <origin>/api/v1/overview`、`GPUFLEET_URL=<origin> GPUFLEET_API_KEY=… gpufleet api overview`（origin 运行时取 `location.origin`）。名册每把 Key 两行：名称 + 作用域徽标（`FULL` 墨底实心、`READ` 描边，不借用状态色）+ 来源徽标（`ENV` 虚线框）+ 右侧动作；第二行前缀、到期（`∞` / 剩余时长，过期则名称加删除线）、最近使用、签发人。`managed` 吊销两段式：第一次点变成实心红“确认吊销”，4 秒内再点才执行；`env` 只显示虚线“只读”，原因放悬停提示。接口 404（旧后端）/ 403（read 作用域）/ 401 时只在本区块显示一行 `/auth/keys 不支持 / 需要 full / 需登录`，不影响其他凭据卡片。底部 DISCOVERY 两个链接 + 复制绝对地址 |
 | 顶栏账户格 | `/auth/session` | 邮箱 + 剩余时长；剩余不足 10 分钟时灯变琥珀并慢呼吸，出现“续期”按钮，可主动原位续期 |
 | 05 事件纸带 | `GET /events/recent` + `EventSource('/api/v1/events')` 的 `fleet_event` | 过滤：全部 / colab / autodl / tailscale / 警告与错误；跟随 / 暂停；等宽一行一事件：时间、灯、铭牌、kind、消息、detail；按 `id` 去重，最多保留 500 条 |
 
@@ -107,6 +108,7 @@
 
 - 所有实时请求带 `credentials: "include"`，`EventSource` 带 `withCredentials`；会话 Cookie 是 HttpOnly，前端不读也不存。
 - 不显示、不存储任何真实 AuthKey、Token、OAuth Secret；引导脚本预览里的 AuthKey 永远是占位符。
+- 唯一例外是刚签发的 Agent API Key 明文：只存在于 AGENT API KEYS 区块组件的内存 state 里，抽屉关闭时组件卸载即清空，点“已保存 ✕”也可提前清空；不写 `localStorage`，模拟器事件流只记名称与前缀。
 - 释放只暴露 `safe_release`，界面上没有“直接 release”的可用按钮。
 - 熔断跳闸时，猎手面板与盾牌同时变红并写出原因，探测日志停止；界面不提供“绕过熔断”的操作。
 - 示例数据里的 IP 只用 tailnet 的 `100.x` 段，不出现私网段或真实中继地址。

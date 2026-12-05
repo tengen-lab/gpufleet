@@ -2116,6 +2116,127 @@ ol.stepper {
   height: 30px;
 }
 
+/* Agent API Keys：签发表单、一次性明文、名册、自发现入口 */
+.key-off {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+.key-form {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 10px;
+}
+.key-form .key-name {
+  flex: 1 1 100%;
+}
+.key-form .seg > button {
+  height: 28px;
+}
+.key-form .btn-solid {
+  margin-left: auto;
+}
+.key-reveal {
+  margin-bottom: 10px;
+  padding: 8px 10px 2px;
+  border: 1px solid var(--warn);
+  border-left-width: 3px;
+  background: var(--face);
+}
+.key-reveal-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+.key-reveal .cmd-label {
+  font: 10.5px var(--mono);
+  letter-spacing: 0.06em;
+  color: var(--ink-3);
+}
+.key-reveal .cmd-text {
+  user-select: all;
+}
+.key-scope-full {
+  background: var(--ink);
+  border-color: var(--ink);
+  color: var(--on-ink);
+  font-weight: 600;
+}
+.key-scope-read {
+  color: var(--ink);
+}
+.key-src-env {
+  border-style: dashed;
+}
+.key-roster {
+  display: flex;
+  flex-direction: column;
+  border-top: 1px solid var(--rule);
+}
+.key-roster li {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 6px 0;
+  border-bottom: 1px solid var(--rule);
+}
+.key-roster li.is-expired .key-n {
+  text-decoration: line-through;
+  color: var(--ink-3);
+}
+.key-line {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 24px;
+}
+.key-n {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.key-lock {
+  padding: 0 8px;
+  border: 1px dashed var(--rule-2);
+  line-height: 22px;
+}
+.key-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 14px;
+  color: var(--ink-2);
+}
+.key-meta i {
+  font-style: normal;
+  letter-spacing: 0.06em;
+}
+.key-prefix {
+  font-size: 11px;
+}
+.key-by {
+  margin-left: auto;
+}
+.key-disco {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 14px;
+  margin-top: 10px;
+}
+.key-disco-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+.key-disco a {
+  color: var(--mesh);
+}
+
 /* ---------------------------------------------------------------- 响应式 */
 @media (max-width: 1180px) {
   .row-a,

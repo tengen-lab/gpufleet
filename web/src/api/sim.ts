@@ -3,8 +3,8 @@
 // 凭据一律是明显的占位符。
 import { failAuth } from "./auth";
 import type {
-  ActionResponse, AuthSession, AuthUser, BootstrapPreview, BootstrapPreviewRequest, Candidate, ColabAuthStart, ColabProbe,
-  CredentialsUpdate, FleetApi, FleetEvent, FleetNode, Health, NodeAction, Overview, ProvidersAuth, ProvisionRequest,
+  ActionResponse, ApiKeyItem, AuthSession, AuthUser, BootstrapPreview, BootstrapPreviewRequest, Candidate, ColabAuthStart, ColabProbe,
+  CreateApiKeyRequest, CreateApiKeyResponse, CredentialsUpdate, FleetApi, FleetEvent, FleetNode, Health, NodeAction, Overview, ProvidersAuth, ProvisionRequest,
   ProvisionResponse, ReconcileResponse, SendCodeResponse, Slot, StockItem, StockResponse, StreamStatus, TailscaleDevice,
   VerifyCodeResponse,
 } from "./types";
@@ -93,6 +93,18 @@ export class SimFleet implements FleetApi {
       this.guard();
     }
   }
+  // Agent API Keys：一把环境变量静态 Key（不可吊销）+ 一把托管 Key；只保存元数据，明文签发后即丢弃
+  private keys: ApiKeyItem[] = [
+    {
+      id: "env_" + hex(12), name: "ci-watcher", prefix: "ci_ro_static...", scope: "read", source: "env", created_by: "",
+      created_at: "", expires_at: "", last_used_at: iso(Date.now() - 3 * MIN),
+    },
+    {
+      id: "key_" + hex(12), name: "claude-code", prefix: "gpf_" + hex(8) + "...", scope: "full", source: "managed", created_by: "operator@example.com",
+      created_at: iso(Date.now() - 2 * 24 * 60 * MIN), expires_at: iso(Date.now() + 88 * 24 * 60 * MIN), last_used_at: iso(Date.now() - 41 * SEC),
+    },
+  ];
+
   private colabOk() {
     return this.prov.colab.status === "ok";
   }
@@ -757,6 +769,7 @@ export class SimFleet implements FleetApi {
     return {
       authenticated: ok, auth_required: true, session_expired: this.auth.expired, expired_email: this.auth.expiredEmail,
       user: ok ? clone(this.auth.user) : null, expires_at: ok ? iso(this.auth.expiresAt) : "", resend_configured: false, demo_mode: true,
+      auth_method: ok ? "session" : "none", scope: ok ? "full" : undefined,
     };
   }
 
@@ -837,6 +850,43 @@ export class SimFleet implements FleetApi {
       parts.push("tailnet");
     }
     this.emit({ kind: "credentials_rotated", message: "credentials hot-swapped in memory: " + (parts.join(", ") || "nothing"), detail: "values never echoed" });
+  }
+
+  async apiKeys(): Promise<ApiKeyItem[]> {
+    this.guard();    await sleep(160);
+    return clone(this.keys);
+  }
+
+  async createApiKey(req: CreateApiKeyRequest): Promise<CreateApiKeyResponse> {
+    this.guard();
+    await sleep(350);
+    const name = req.name.trim();
+    if (!name) throw new Error("400 api key name is required");
+    if (name.length > 80) throw new Error("400 api key name exceeds 80 characters");
+    const scope = req.scope || "full";
+    if (scope !== "full" && scope !== "read") throw new Error("400 scope must be full or read");
+    const ttl = req.ttl_days ?? 0;
+    if (ttl < 0) throw new Error("400 ttl_days must be >= 0");
+    const token = "gpf_sim_" + hex(32);
+    const now = Date.now();
+    const key: ApiKeyItem = {
+      id: "key_" + hex(12), name, prefix: token.slice(0, 12) + "...", scope, source: "managed", created_by: this.auth.user?.email ?? "local",
+      created_at: iso(now), expires_at: ttl > 0 ? iso(now + ttl * 24 * 60 * MIN) : "", last_used_at: "",
+    };
+    this.keys.push(key);
+    // 事件流只记名称与前缀，明文绝不进入事件
+    this.emit({ kind: "api_key_created", message: "api key minted: " + name + " (" + scope + ")", detail: key.prefix + " · " + (ttl > 0 ? "ttl " + ttl + "d" : "no expiry") });
+    return { ok: true, token, key: clone(key) };
+  }
+
+  async revokeApiKey(id: string): Promise<void> {
+    this.guard();
+    await sleep(250);
+    const k = this.keys.find((x) => x.id === id);
+    if (!k) throw new Error("404 auth: api key not found");
+    if (k.source === "env") throw new Error("400 auth: static environment api key cannot be revoked via API");
+    this.keys = this.keys.filter((x) => x.id !== id);
+    this.emit({ kind: "api_key_revoked", level: "warn", message: "api key revoked: " + k.name, detail: k.prefix });
   }
 
   // ---------------------------------------------------------------- 仅模拟：故障注入

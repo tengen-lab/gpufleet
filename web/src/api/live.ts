@@ -2,7 +2,7 @@
 // 一律携带 Cookie（gpufleet_session 为 HttpOnly，前端读不到也不保存）。
 import { failAuth } from "./auth";
 import type {
-  ActionResponse, AuthSession, BootstrapPreview, BootstrapPreviewRequest, ColabAuthStart, CredentialsUpdate, FleetApi, FleetEvent,
+  ActionResponse, ApiKeyItem, AuthSession, BootstrapPreview, BootstrapPreviewRequest, ColabAuthStart, CreateApiKeyRequest, CreateApiKeyResponse, CredentialsUpdate, FleetApi, FleetEvent,
   FleetNode, Health, NodeAction, Overview, ProvidersAuth, ProvisionRequest, ProvisionResponse, ReconcileResponse, SendCodeResponse,
   Slot, StockResponse, StreamStatus, TailscaleDevice, VerifyCodeResponse,
 } from "./types";
@@ -80,6 +80,11 @@ export function createLiveApi(): FleetApi {
     colabAuthComplete: (code: string) => call<{ ok: boolean; balance_cu: number }>("/providers/colab/auth/complete", post({ code })),
     putCredentials: async (c: CredentialsUpdate) => {
       await call<{ ok: boolean }>("/providers/credentials", { method: "PUT", body: JSON.stringify(c) });
+    },
+    apiKeys: async () => arr((await call<{ keys: ApiKeyItem[] | null }>("/auth/keys")).keys),
+    createApiKey: (req: CreateApiKeyRequest) => call<CreateApiKeyResponse>("/auth/keys", post(req)),
+    revokeApiKey: async (id: string) => {
+      await call<{ ok: boolean }>("/auth/keys/" + encodeURIComponent(id), { method: "DELETE" });
     },
 
     subscribe(onEvent: (e: FleetEvent) => void, onStatus?: (s: StreamStatus) => void) {
