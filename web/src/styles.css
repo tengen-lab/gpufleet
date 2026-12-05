@@ -548,6 +548,17 @@ select:focus-visible {
 .ctrl-row .theme-btn {
   height: 22px;
 }
+.tb-reauth {
+  height: 20px;
+  padding: 0 4px;
+  justify-content: flex-start;
+  color: var(--warn);
+  font: 600 11px var(--mono);
+}
+.auth-head .btn {
+  height: 22px;
+  padding: 0 6px;
+}
 .tb-stream {
   display: inline-flex;
   align-items: center;

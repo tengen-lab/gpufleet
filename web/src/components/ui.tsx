@@ -129,7 +129,7 @@ export function Drawer({ open, onClose, title, sub, wide, children }: { open: bo
     back.current = document.activeElement;
     ref.current?.focus();
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
+      if (e.key === "Escape" && !document.querySelector(".renew-layer")) onClose();
     };
     window.addEventListener("keydown", onKey);
     document.body.classList.add("drawer-open");

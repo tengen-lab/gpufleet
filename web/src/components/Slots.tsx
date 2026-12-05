@@ -8,8 +8,10 @@ import { Drawer, Led, Plate, SectionHead, type Tone } from "./ui";
 
 const STATE_CN: Record<string, string> = { hunting: "搜寻中", satisfied: "已满足", blocked: "被熔断阻塞", paused: "暂停", degraded: "降级" };
 
+const isSatisfied = (s: Slot) => s.target_count > 0 && s.assigned_node_ids.length >= s.target_count;
+
 function slotTone(s: Slot): Tone {
-  if (s.state === "satisfied") return "ok";
+  if (isSatisfied(s)) return "ok";
   if (s.state === "blocked") return "crit";
   return "warn";
 }
@@ -42,11 +44,11 @@ function SlotRow({ s, nodes, stock, now, breaker }: { s: Slot; nodes: FleetNode[
   const hits = s.candidates.map((c) => assigned.filter((n) => nodeMatches(c, n, stock?.autodl_stock)));
   const have = s.assigned_node_ids.length;
   const firstHit = hits.findIndex((h) => h.length > 0);
-  const hunting = s.state !== "satisfied";
+  const hunting = !isSatisfied(s);
   return (
     <li className={"slot slot-" + s.state}>
       <div className="slot-head">
-        <Led tone={slotTone(s)} breathe={s.state === "hunting"} label={STATE_CN[s.state] ?? s.state} />
+        <Led tone={slotTone(s)} breathe={hunting && s.state !== "blocked"} label={STATE_CN[s.state] ?? s.state} />
         {s.priority != null && (
           <span className="prio num" title="priority：数字越大越先评估">
             P{s.priority}

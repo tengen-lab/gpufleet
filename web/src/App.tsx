@@ -192,6 +192,8 @@ export function App() {
         onCreds={() => setCreds("open")}
         onLogout={() => void logout()}
         onRenew={() => setManualRenew(true)}
+        colabAuth={colabAuthBad ? String(colabAuth) : ""}
+        onReauth={() => setCreds("colab")}
       />
       {colabAuthBad && (
         <div className="banner banner-warn" role="alert">
@@ -236,6 +238,7 @@ export function App() {
         <span>{mode === "sim" ? "sim" : (res?.health?.version ?? "—") + " · uptime " + (res?.health?.uptime_sec ?? "—") + "s"}</span>
       </footer>
 
+      <div className="drawers" inert={renewOpen ? true : undefined}>
       <SlotEditor open={editSlots} slots={data.slots} stock={data.stock} onClose={() => setEditSlots(false)} onSave={saveSlots} />
       <ProvisionDrawer open={!!prov} prefill={prov} api={api} stock={data.stock} onClose={() => setProv(null)} onDone={provisioned} />
       <Inspector node={node} devices={data.devices} api={api} onClose={() => setSelected(null)} onChanged={() => void refresh()} />
@@ -249,7 +252,8 @@ export function App() {
         onLogout={() => void logout()}
         onChanged={() => void refresh()}
       />
-      {renewOpen && api && <RenewModal api={api} email={session?.expired_email || sig.email || session?.user?.email || ""} onDone={signedIn} />}
+      </div>
+      {renewOpen && api && <RenewModal api={api} email={session?.expired_email || sig.email || session?.user?.email || ""} onDone={signedIn} onCancel={expired ? undefined : () => setManualRenew(false)} />}
       <Toasts />
     </>
   );
@@ -260,6 +264,7 @@ function SimBanner({ reason, sim }: { reason?: string; sim: SimFleet }) {
     <div className="banner banner-sim" role="status">
       <span className="hazard" aria-hidden="true" />
       <b title={reason}>SIM 本地模拟</b>
+      {reason && reason.startsWith("后端") && <span className="mono tiny tone-warn">/api/v1/health ✕</span>}
       <span className="grow" />
       <span className="sim-tools">
         <span className="tb-k">inject</span>

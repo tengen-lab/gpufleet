@@ -5,7 +5,7 @@ import { mmss } from "../lib/format";
 import { useNow } from "../lib/store";
 import { Led } from "./ui";
 
-export function AuthPanel({ api, mode, email0, onDone }: { api: FleetApi; mode: "login" | "renew"; email0?: string; onDone: (s: AuthSession) => void }) {
+export function AuthPanel({ api, mode, email0, onDone, onCancel }: { api: FleetApi; mode: "login" | "renew"; email0?: string; onDone: (s: AuthSession) => void; onCancel?: () => void }) {
   const now = useNow(500);
   const [email, setEmail] = useState(email0 ?? "");
   const [code, setCode] = useState("");
@@ -66,7 +66,12 @@ export function AuthPanel({ api, mode, email0, onDone }: { api: FleetApi; mode: 
       <div className="auth-head">
         <Led tone={mode === "renew" ? "warn" : "off"} breathe={mode === "renew"} />
         <span className="tb-k">{mode === "renew" ? "SESSION EXPIRED" : "SIGN IN"}</span>
-        <b>{mode === "renew" ? "会话过期 · 原位续期" : "登录 gpufleet"}</b>
+        <b>{mode === "renew" ? (onCancel ? "原位续期" : "会话过期 · 原位续期") : "登录 gpufleet"}</b>
+        {onCancel && (
+          <button type="button" className="btn btn-quiet" onClick={onCancel} aria-label="取消续期">
+            ✕
+          </button>
+        )}
       </div>
 
       <label>
@@ -146,12 +151,12 @@ export function LoginScreen({ api, onDone, onSim }: { api: FleetApi; onDone: (s:
   );
 }
 
-export function RenewModal({ api, email, onDone }: { api: FleetApi; email: string; onDone: (s: AuthSession) => void }) {
+export function RenewModal({ api, email, onDone, onCancel }: { api: FleetApi; email: string; onDone: (s: AuthSession) => void; onCancel?: () => void }) {
   return (
     <div className="renew-layer" role="dialog" aria-modal="true" aria-label="会话过期，续期">
       <div className="renew-scrim" />
       <div className="renew-plate">
-        <AuthPanel api={api} mode="renew" email0={email} onDone={onDone} />
+        <AuthPanel api={api} mode="renew" email0={email} onDone={onDone} onCancel={onCancel} />
       </div>
     </div>
   );

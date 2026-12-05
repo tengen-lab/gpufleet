@@ -55,8 +55,10 @@ function AccountBadge({ s, now, onRenew }: { s: AuthSession; now: number; onRene
 }
 
 export function TopBar({
-  ov, mode, stream, error, onMode, onReconcile, reconciling, session, onCreds, onLogout, onRenew,
+  ov, mode, stream, error, onMode, onReconcile, reconciling, session, onCreds, onLogout, onRenew, colabAuth, onReauth,
 }: {
+  colabAuth: string;
+  onReauth: () => void;
   session: AuthSession | null;
   onCreds: () => void;
   onLogout: () => void;
@@ -161,7 +163,13 @@ export function TopBar({
             {tripped ? "熔断跳闸" : "熔断器闭合"}
           </span>
         </span>
+        {colabAuth ? (
+          <button type="button" className="btn btn-quiet tb-reauth" onClick={onReauth}>
+            <Led tone="warn" breathe /> OAuth {colabAuth} · 重新授权 Colab
+          </button>
+        ) : (
         <span className="tb-sub num">{tripped ? c?.circuit_breaker_reason || "401/403/412/429" : (c ? c.pacing_grid_sec / 60 : 15) + "m 栅格 · ≥" + (c?.min_probe_gap_sec ?? 12) + "s"}</span>
+        )}
       </div>
 
       <div className="tb-cell tb-account">
@@ -171,8 +179,8 @@ export function TopBar({
           <span className="tb-v mono quiet tiny">auth off</span>
         )}
         <span className="tb-acts">
-          <button type="button" className="btn btn-quiet" onClick={onCreds} title="凭据与登录">
-            凭据
+          <button type="button" className="btn btn-quiet" onClick={onCreds}>
+            凭据与登录
           </button>
           {session?.auth_required && session.authenticated && (
             <button type="button" className="btn btn-quiet" onClick={onLogout} aria-label="退出登录" title="退出登录">

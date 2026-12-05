@@ -7,7 +7,9 @@ import { Gauge, Led, SectionHead } from "./ui";
 
 const LS_SEC = 180;
 const EXEC_SEC = 900;
-const PROBE_KINDS = /^(probe|circuit_breaker|orphan|window)/;
+// 契约未定义事件 kind 词表：kind 前缀和消息内容任一命中即算探测相关
+const PROBE_KINDS = /^(probe|circuit|breaker|orphan|window|assign)/;
+const PROBE_MSG = /colab new|\[\?\]|circuit breaker|window #/i;
 
 export function HunterPanel({ ov, nodes, events, stock, providers, onReauth }: { ov?: Overview; nodes: FleetNode[]; events: FleetEvent[]; stock?: StockResponse; providers?: ProvidersAuth; onReauth: () => void }) {
   const now = useNow(250);
@@ -25,7 +27,7 @@ export function HunterPanel({ ov, nodes, events, stock, providers, onReauth }: {
   const reserved = c?.reserved_slots ?? 0;
 
   const log = useMemo(() => {
-    const lines = events.filter((e) => e.provider === "colab" && PROBE_KINDS.test(e.kind)).slice(-14).reverse();
+    const lines = events.filter((e) => e.provider === "colab" && (PROBE_KINDS.test(e.kind) || PROBE_MSG.test(e.message))).slice(-14).reverse();
     return lines;
   }, [events]);
 
@@ -100,7 +102,7 @@ export function HunterPanel({ ov, nodes, events, stock, providers, onReauth }: {
           </li>
         ))}
         {log.map((e) => {
-          const orphan = e.kind.startsWith("orphan");
+          const orphan = e.kind.startsWith("orphan") || e.message.includes("[?]");
           const cls = e.level === "error" ? "pl-crit" : orphan ? "pl-orphan" : e.level === "warn" ? "pl-warn" : e.kind === "probe_ok" ? "pl-ok" : "pl-info";
           const ms = /elapsed=([\d.]+s)/.exec(e.detail)?.[1];
           return (
