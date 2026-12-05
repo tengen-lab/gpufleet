@@ -13,6 +13,7 @@ import { ProvisionDrawer } from "./components/Provision";
 import { SlotEditor, SlotsPanel } from "./components/Slots";
 import { StockRadar, type ProvisionPrefill } from "./components/Stock";
 import { TopBar, type Mode } from "./components/TopBar";
+import { PanelGuard } from "./components/Guard";
 import { Led } from "./components/ui";
 import { dismissToast, toast, toasts, useStore } from "./lib/store";
 import { useFleet } from "./lib/useFleet";
@@ -222,13 +223,23 @@ export function App() {
         ) : (
           <>
             <div className="row row-a">
-              <SlotsPanel slots={data.slots} nodes={data.nodes} stock={data.stock} onEdit={() => setEditSlots(true)} breaker={breaker} />
-              <HunterPanel ov={data.overview} nodes={data.nodes} events={data.events} stock={data.stock} providers={data.providers} onReauth={() => setCreds("colab")} />
+              <PanelGuard name="SLOTS">
+                <SlotsPanel slots={data.slots} nodes={data.nodes} stock={data.stock} onEdit={() => setEditSlots(true)} breaker={breaker} />
+              </PanelGuard>
+              <PanelGuard name="COLAB HUNTER">
+                <HunterPanel ov={data.overview} nodes={data.nodes} events={data.events} stock={data.stock} providers={data.providers} onReauth={() => setCreds("colab")} />
+              </PanelGuard>
             </div>
-            <NodesPanel nodes={data.nodes} devices={data.devices} selected={selected} onSelect={setSelected} onProvision={() => setProv({ provider: "autodl" })} />
+            <PanelGuard name="ROSTER">
+              <NodesPanel nodes={data.nodes} devices={data.devices} selected={selected} onSelect={setSelected} onProvision={() => setProv({ provider: "autodl" })} />
+            </PanelGuard>
             <div className="row row-c">
-              <StockRadar stock={data.stock} regions={regions} allRegions={seen} onRegions={setRegions} onPick={setProv} onRefresh={() => void refreshStock()} />
-              <EventTape events={data.events} stream={data.stream} live={mode !== "sim"} />
+              <PanelGuard name="STOCK RADAR">
+                <StockRadar stock={data.stock} regions={regions} allRegions={seen} onRegions={setRegions} onPick={setProv} onRefresh={() => void refreshStock()} />
+              </PanelGuard>
+              <PanelGuard name="EVENT TAPE">
+                <EventTape events={data.events} stream={data.stream} live={mode !== "sim"} />
+              </PanelGuard>
             </div>
           </>
         )}

@@ -114,7 +114,8 @@
 ## 5. 来源说明
 
 - 冻结契约：`docs/architecture-and-api.md`、`docs/autodl-api.md`。
-- 登录、续期、凭据重连与槽位 `priority` / `reserve_colab_quota` 来自编排器转来的后端增量契约（handoff `msg_f6efc346a0dc`），尚未写进冻结契约文档；前端按该说明实现，只经过浏览器内模拟器和拦截响应验证，未连真实后端。
+- 登录、续期、凭据重连与槽位 `priority` / `reserve_colab_quota` 最初来自编排器转来的后端增量说明（handoff `msg_f6efc346a0dc`），现已写进 `architecture-and-api.md` 的 2.11、2.12 节。
+- 2026-12-06 用 `gpufleet serve --demo --require-auth` 真实后端完整走过一遍：验证码登录（含输错）、退出、协调、改槽位、引导脚本预览、开通、安全释放、保活 ping、凭据抽屉、SSE 事件流，控制台除输错验证码那次 401 外无错误。
 
 ## 6. 工程
 
@@ -133,4 +134,5 @@
 - 实时模式下会话过期时，浏览器会为那次 401 请求自己在控制台记一条资源加载错误，前端无法屏蔽。
 - 事件 `kind` 没有词表（契约只举了 `keepalive_ok`）：探测日志按 kind 前缀和消息内容（`colab new`、`[?]`、`circuit breaker`）双重匹配。
 - 槽位 `state` 只举了 `hunting`：界面用 `assigned_node_ids.length >= target_count` 判断是否满足，`state` 只作文字显示。
+- Go 的空切片会序列化成 `null`（实测槽位未分配节点时 `assigned_node_ids: null`）：前端在入口处把列表字段补成空数组，并给每个面板加了故障隔离；建议后端统一返回 `[]`。
 - 没有“复位熔断器”接口：实时模式下只显示状态与原因；本地模拟提供注入 / 复位按钮仅用于演示。

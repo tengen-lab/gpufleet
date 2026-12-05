@@ -652,6 +652,14 @@ select:focus-visible {
   min-width: 0;
   border-top: 2px solid var(--ink);
 }
+.panel-fault {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 12px 0;
+  color: var(--crit);
+}
 .booting {
   padding: 80px 0;
   text-align: center;

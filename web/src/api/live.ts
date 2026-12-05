@@ -32,7 +32,8 @@ async function call<T>(path: string, init?: RequestInit & { timeoutMs?: number }
     } catch {
       data = undefined;
     }
-    if (res.status === 401) throw failAuth(data as Parameters<typeof failAuth>[0]);
+    // /auth/* 的 401 是验证码错误之类的业务失败，不是会话失效
+    if (res.status === 401 && !path.startsWith("/auth/")) throw failAuth(data as Parameters<typeof failAuth>[0]);
     if (!res.ok) {
       const msg = (data && typeof data === "object" && "error" in data && String((data as { error: unknown }).error)) || text.slice(0, 200) || res.statusText;
       throw new ApiError(res.status, res.status + " " + msg);
@@ -45,6 +46,12 @@ async function call<T>(path: string, init?: RequestInit & { timeoutMs?: number }
 
 const post = (body: unknown): RequestInit => ({ method: "POST", body: JSON.stringify(body) });
 
+// Go 的 nil 切片序列化为 null：入口处统一补成空数组
+const arr = <T,>(x: T[] | null | undefined): T[] => x ?? [];
+const normSlot = (s: Slot): Slot => ({ ...s, candidates: arr(s.candidates), assigned_node_ids: arr(s.assigned_node_ids) });
+const normStock = (s: StockResponse): StockResponse => ({ ...s, autodl_stock: arr(s.autodl_stock), colab_probes: arr(s.colab_probes) });
+const normDevice = (d: TailscaleDevice): TailscaleDevice => ({ ...d, tags: arr(d.tags) });
+
 export function createLiveApi(): FleetApi {
   return {
     kind: "live",
@@ -53,12 +60,12 @@ export function createLiveApi(): FleetApi {
     nodes: async () => (await call<{ nodes: FleetNode[] | null }>("/nodes")).nodes ?? [],
     provision: (req: ProvisionRequest) => call<ProvisionResponse>("/nodes/provision", post(req)),
     action: (id: string, action: NodeAction) => call<ActionResponse>("/nodes/" + encodeURIComponent(id) + "/action", { ...post({ action }), timeoutMs: 120000 }),
-    stock: (regions?: string[]) =>
-      call<StockResponse>("/pools/stock" + (regions?.length ? "?regions=" + encodeURIComponent(regions.join(",")) : ""), { timeoutMs: 30000 }),
-    slots: async () => (await call<{ slots: Slot[] | null }>("/slots")).slots ?? [],
-    putSlots: async (slots: Slot[]) => (await call<{ slots: Slot[] | null }>("/slots", { method: "PUT", body: JSON.stringify({ slots }) })).slots ?? slots,
+    stock: async (regions?: string[]) =>
+      normStock(await call<StockResponse>("/pools/stock" + (regions?.length ? "?regions=" + encodeURIComponent(regions.join(",")) : ""), { timeoutMs: 30000 })),
+    slots: async () => arr((await call<{ slots: Slot[] | null }>("/slots")).slots).map(normSlot),
+    putSlots: async (slots: Slot[]) => arr((await call<{ slots: Slot[] | null }>("/slots", { method: "PUT", body: JSON.stringify({ slots }) })).slots ?? slots).map(normSlot),
     reconcile: () => call<{ ok: boolean; reconciled_at: string; actions: string[] | null }>("/reconcile", { method: "POST", timeoutMs: 60000 }).then((r): ReconcileResponse => ({ ...r, actions: r.actions ?? [] })),
-    devices: async () => (await call<{ devices: TailscaleDevice[] | null }>("/tailscale/devices")).devices ?? [],
+    devices: async () => arr((await call<{ devices: TailscaleDevice[] | null }>("/tailscale/devices")).devices).map(normDevice),
     bootstrapPreview: (req: BootstrapPreviewRequest) => call<BootstrapPreview>("/tailscale/bootstrap-preview", post(req)),
     recentEvents: async () => (await call<{ events: FleetEvent[] | null }>("/events/recent")).events ?? [],
 
