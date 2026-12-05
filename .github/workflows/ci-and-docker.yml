@@ -1,0 +1,126 @@
+name: CI and Docker
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Secret and private IP leak scan
+        run: |
+          if git grep -nE '192\.168\.|8\.148\.|tskey-auth-[A-Za-z0-9]{10,}|re_[A-Za-z0-9_]{15,}' -- ':!*test.go' ':!AGENTS.md'; then
+            echo "Found forbidden secret or private IP literal!"
+            exit 1
+          fi
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.x"
+          cache: true
+
+      - name: Go vet and race tests
+        run: |
+          go vet ./...
+          go test -race -count=1 ./...
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Web TypeScript check and Vite build
+        run: |
+          npm --prefix web ci
+          npm --prefix web run build
+
+  docker:
+    needs: verify
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-qemu-action@v3
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/tengen-lab/gpufleet
+          tags: |
+            type=raw,value=latest,enable={{is_default_branch}}
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=sha
+
+      - id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  smoke-container:
+    needs: docker
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Pull built multi-arch image and smoke test colab CLI + keyring + serve
+        env:
+          IMAGE_REF: ghcr.io/tengen-lab/gpufleet@${{ needs.docker.outputs.digest }}
+        run: |
+          docker pull "$IMAGE_REF"
+          docker run --rm --entrypoint colab "$IMAGE_REF" version
+          docker run --rm --entrypoint python3 "$IMAGE_REF" -c "import keyring; kr = keyring.get_keyring(); print(type(kr).__name__); assert 'Plaintext' in type(kr).__name__"
+
+          docker run -d --name gpufleet-smoke -p 18090:8090 "$IMAGE_REF" serve --demo --require-auth --web-dir /srv/gpufleet/web
+          trap 'docker rm -f gpufleet-smoke >/dev/null 2>&1 || true' EXIT
+
+          for i in $(seq 1 20); do
+            if curl -fsSL http://127.0.0.1:18090/api/v1/health >/dev/null 2>&1; then
+              break
+            fi
+            sleep 0.5
+          done
+
+          curl -fsSL http://127.0.0.1:18090/api/v1/health
+          curl -fsSL http://127.0.0.1:18090/api/v1/auth/session
+          curl -fsSL http://127.0.0.1:18090/ | grep -i "<title"

@@ -1,0 +1,12 @@
+.git
+.github
+bin
+dist
+data
+gpufleet
+gpufleet.local.json
+*.db
+*.state.json
+.DS_Store
+web/node_modules
+web/dist

@@ -1,0 +1,24 @@
+services:
+  gpufleet:
+    image: ghcr.io/tengen-lab/gpufleet:latest
+    # build: .
+    container_name: gpufleet
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8090:8090"
+    volumes:
+      - ./data:/data
+    environment:
+      GPUFLEET_ADDR: 0.0.0.0:8090
+      GPUFLEET_PUBLIC_URL: ${GPUFLEET_PUBLIC_URL:-http://127.0.0.1:8090}
+      GPUFLEET_ALLOWED_EMAILS: ${GPUFLEET_ALLOWED_EMAILS:-}
+      RESEND_API_KEY: ${RESEND_API_KEY:-}
+      RESEND_FROM_EMAIL: ${RESEND_FROM_EMAIL:-GPUFleet <noreply@notifications.atoma.one>}
+      AUTODL_TOKEN: ${AUTODL_TOKEN:-}
+      TAILSCALE_OAUTH_CLIENT_ID: ${TAILSCALE_OAUTH_CLIENT_ID:-}
+      TAILSCALE_OAUTH_CLIENT_SECRET: ${TAILSCALE_OAUTH_CLIENT_SECRET:-}
+      TAILSCALE_TAILNET: ${TAILSCALE_TAILNET:--}
+      # 如果部署在机房云主机上，建议通过家庭/稳定出口代理访问 Colab，降低机房 IP 风控概率：
+      # HTTP_PROXY: http://host.docker.internal:7890
+      # HTTPS_PROXY: http://host.docker.internal:7890
+      # NO_PROXY: localhost,127.0.0.1,api.autodl.com,api.resend.com

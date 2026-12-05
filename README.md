@@ -28,3 +28,18 @@
 ```bash
 go run ./cmd/gpufleet serve --demo --require-auth --addr 127.0.0.1:8090
 ```
+
+## Docker / GHCR 部署（推荐）
+
+仓库已配置 GitHub Actions 自动构建 `linux/amd64` + `linux/arm64` 多架构镜像并推送至 `ghcr.io/tengen-lab/gpufleet`：
+
+```bash
+docker compose up -d
+# 或快速无凭据演示模式：
+docker run --rm -p 127.0.0.1:8090:8090 ghcr.io/tengen-lab/gpufleet:latest serve --demo --require-auth --web-dir /srv/gpufleet/web
+```
+
+### 容器化运维关键点
+
+1. **无头 Linux Keyring 持久化**：容器内预装官方 `google-colab-cli==0.8.1` 与 `keyrings.alt==5.0.2`（`PYTHON_KEYRING_BACKEND=keyrings.alt.file.PlaintextKeyring`，数据置于 `/data/xdg`，宿主挂载 `./data:/data`）。首次使用或 OAuth 过期时，直接打开 Web 控制台 **凭据与登录** 抽屉完成 2 步 Google 授权后，凭据会安全落盘到持久化卷，重启不丢失。
+2. **网络出口与风控建议**：若将容器部署在家宽 NAS / PVE，可直接出网；若部署在机房云主机，建议在 `docker-compose.yml` 取消 `HTTPS_PROXY` 注释将 Colab CLI 流量经住宅代理出口路由，`NO_PROXY` 绕行 `api.autodl.com` 与 `api.resend.com`。
