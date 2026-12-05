@@ -1,6 +1,10 @@
 package fleet
 
-import "time"
+import (
+	"time"
+
+	"github.com/tengen-lab/gpufleet/internal/colab"
+)
 
 // Overview mirrors GET /api/v1/overview in docs/architecture-and-api.md.
 type Overview struct {
@@ -34,9 +38,13 @@ type CountsSummary struct {
 type ColabOverview struct {
 	Channel               string  `json:"channel"`
 	Configured            bool    `json:"configured"`
+	AuthStatus            string  `json:"auth_status,omitempty"`
+	AuthMessage           string  `json:"auth_message,omitempty"`
 	BalanceCU             float64 `json:"balance_cu"`
 	RateCUPerHr           float64 `json:"rate_cu_per_hr"`
 	ActiveAssignments     int     `json:"active_assignments"`
+	MaxActiveSessions     int     `json:"max_active_sessions"`
+	ReservedSlots         int     `json:"reserved_slots"`
 	CircuitBreakerTripped bool    `json:"circuit_breaker_tripped"`
 	CircuitBreakerReason  string  `json:"circuit_breaker_reason"`
 	WindowIndex           int     `json:"window_index"`
@@ -125,16 +133,49 @@ type CandidateSpec struct {
 
 // SlotSpec declares desired compute capacity and fallback order.
 type SlotSpec struct {
-	ID               string          `json:"id"`
-	Role             string          `json:"role"`
-	TargetCount      int             `json:"target_count"`
-	Candidates       []CandidateSpec `json:"candidates"`
-	JoinTailscale    bool            `json:"join_tailscale"`
-	KeepaliveEnabled bool            `json:"keepalive_enabled"`
-	AssignedNodeIDs  []string        `json:"assigned_node_ids"`
-	State            string          `json:"state"` // satisfied | hunting | degraded | paused
-	LastAttemptAt    string          `json:"last_attempt_at,omitempty"`
-	LastError        string          `json:"last_error,omitempty"`
+	ID                string          `json:"id"`
+	Role              string          `json:"role"`
+	Priority          int             `json:"priority,omitempty"`
+	ReserveColabQuota bool            `json:"reserve_colab_quota,omitempty"`
+	TargetCount       int             `json:"target_count"`
+	Candidates        []CandidateSpec `json:"candidates"`
+	JoinTailscale     bool            `json:"join_tailscale"`
+	KeepaliveEnabled  bool            `json:"keepalive_enabled"`
+	AssignedNodeIDs   []string        `json:"assigned_node_ids"`
+	State             string          `json:"state"` // satisfied | hunting | degraded | paused
+	LastAttemptAt     string          `json:"last_attempt_at,omitempty"`
+	LastError         string          `json:"last_error,omitempty"`
+}
+
+// AutoDLAuthView exposes AutoDL API key health without revealing secrets.
+type AutoDLAuthView struct {
+	Status        string  `json:"status"` // ok | unconfigured | invalid
+	Configured    bool    `json:"configured"`
+	AvailableYuan float64 `json:"available_yuan,omitempty"`
+	Message       string  `json:"message,omitempty"`
+}
+
+// TailscaleAuthView exposes Tailscale OAuth health without revealing secrets.
+type TailscaleAuthView struct {
+	Status     string `json:"status"` // ok | unconfigured | invalid
+	Configured bool   `json:"configured"`
+	Tailnet    string `json:"tailnet"`
+	Message    string `json:"message,omitempty"`
+}
+
+// ProvidersAuthResponse backs GET /api/v1/providers/auth.
+type ProvidersAuthResponse struct {
+	Colab     colab.ReauthStatus `json:"colab"`
+	AutoDL    AutoDLAuthView     `json:"autodl"`
+	Tailscale TailscaleAuthView  `json:"tailscale"`
+}
+
+// UpdateCredentialsRequest hot-rotates AutoDL or Tailscale credentials in memory via PUT /api/v1/providers/credentials.
+type UpdateCredentialsRequest struct {
+	AutoDLToken           string `json:"autodl_token,omitempty"`
+	TailscaleClientID     string `json:"tailscale_client_id,omitempty"`
+	TailscaleClientSecret string `json:"tailscale_client_secret,omitempty"`
+	TailscaleTailnet      string `json:"tailscale_tailnet,omitempty"`
 }
 
 // StockEntry enriches autodl stock results with inspection timestamps.

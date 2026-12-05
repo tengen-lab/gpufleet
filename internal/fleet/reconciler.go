@@ -12,10 +12,10 @@ import (
 	"sync"
 	"time"
 
-	"github.com/zhiyue/gpufleet/internal/autodl"
-	"github.com/zhiyue/gpufleet/internal/colab"
-	"github.com/zhiyue/gpufleet/internal/config"
-	"github.com/zhiyue/gpufleet/internal/tailscale"
+	"github.com/tengen-lab/gpufleet/internal/autodl"
+	"github.com/tengen-lab/gpufleet/internal/colab"
+	"github.com/tengen-lab/gpufleet/internal/config"
+	"github.com/tengen-lab/gpufleet/internal/tailscale"
 )
 
 // ColabBackend defines the subset of official `colab` CLI calls used by the coordinator.
@@ -23,6 +23,7 @@ type ColabBackend interface {
 	Usage(ctx context.Context) (colab.UsageInfo, error)
 	Sessions(ctx context.Context) ([]colab.SessionInfo, error)
 	CreateSession(ctx context.Context, req colab.CreateSessionRequest) (colab.SessionInfo, error)
+	AdoptOrphanSession(ctx context.Context, sessionName string, allowedGPUs []string) (*colab.SessionInfo, error)
 	ListDir(ctx context.Context, sessionName, remotePath string) (string, error)
 	ExecCode(ctx context.Context, sessionName, pythonCode string, timeoutSec int) (string, error)
 	StopSession(ctx context.Context, sessionName string) error
@@ -56,16 +57,18 @@ type persistedState struct {
 
 // Service owns multi-provider node discovery, slot waterfall reconciliation, keepalive supervision, and SSE events.
 type Service struct {
-	cfg       config.Config
-	demoMode  bool
-	colabCLI  ColabBackend
-	keepalive *colab.KeepaliveSupervisor
-	window    *colab.WindowScheduler
-	autodl    AutoDLBackend
-	tailscale TailscaleBackend
-	events    *EventBus
-	nowFn     func() time.Time
-	startedAt time.Time
+	cfg           config.Config
+	demoMode      bool
+	colabCLI      ColabBackend
+	keepalive     *colab.KeepaliveSupervisor
+	window        *colab.WindowScheduler
+	reauth        *colab.ReauthManager
+	autodl        AutoDLBackend
+	tailscale     TailscaleBackend
+	events        *EventBus
+	nowFn         func() time.Time
+	post503WaitFn func(context.Context, time.Duration) error
+	startedAt     time.Time
 
 	mu                 sync.RWMutex
 	nodes              map[string]*Node
@@ -79,12 +82,14 @@ type Service struct {
 
 // ServiceDeps wires live or mock provider backends into Service.
 type ServiceDeps struct {
-	Config    config.Config
-	DemoMode  bool
-	Colab     ColabBackend
-	AutoDL    AutoDLBackend
-	Tailscale TailscaleBackend
-	NowFunc   func() time.Time
+	Config      config.Config
+	DemoMode    bool
+	Colab       ColabBackend
+	ColabReauth *colab.ReauthManager
+	AutoDL      AutoDLBackend
+	Tailscale   TailscaleBackend
+	NowFunc     func() time.Time
+	Post503Wait func(context.Context, time.Duration) error
 }
 
 // NewService constructs a Service, loads persisted state, or initializes interactive demo state if DemoMode is enabled.
@@ -93,24 +98,36 @@ func NewService(deps ServiceDeps) *Service {
 	if nowFn == nil {
 		nowFn = time.Now
 	}
+	waitFn := deps.Post503Wait
+	if waitFn == nil {
+		waitFn = sleepWithContext
+	}
 	s := &Service{
-		cfg:       deps.Config,
-		demoMode:  deps.DemoMode,
-		colabCLI:  deps.Colab,
-		window:    colab.NewWindowScheduler(deps.Config.Colab.PacingGridSec),
-		autodl:    deps.AutoDL,
-		tailscale: deps.Tailscale,
-		events:    NewEventBus(500),
-		nowFn:     nowFn,
-		startedAt: nowFn(),
-		nodes:     make(map[string]*Node),
+		cfg:           deps.Config,
+		demoMode:      deps.DemoMode,
+		colabCLI:      deps.Colab,
+		window:        colab.NewWindowScheduler(deps.Config.Colab.PacingGridSec),
+		reauth:        deps.ColabReauth,
+		autodl:        deps.AutoDL,
+		tailscale:     deps.Tailscale,
+		events:        NewEventBus(500),
+		nowFn:         nowFn,
+		post503WaitFn: waitFn,
+		startedAt:     nowFn(),
+		nodes:         make(map[string]*Node),
 	}
 	if s.colabCLI != nil {
 		s.keepalive = colab.NewKeepaliveSupervisor(s.colabCLI, colab.KeepaliveConfig{
-			LSInterval:        time.Duration(deps.Config.Colab.KeepaliveLSInterval) * time.Second,
-			ExecInterval:      time.Duration(deps.Config.Colab.KeepaliveExecInterval) * time.Second,
-			LostConfirmations: deps.Config.Colab.LostConfirmations,
+			LSInterval:            time.Duration(deps.Config.Colab.KeepaliveLSInterval) * time.Second,
+			ExecInterval:          time.Duration(deps.Config.Colab.KeepaliveExecInterval) * time.Second,
+			DegradedRetryInterval: 30 * time.Second,
+			LostConfirmations:     deps.Config.Colab.LostConfirmations,
 		})
+		if s.reauth == nil {
+			if rc, ok := s.colabCLI.(colab.ReauthUsageClient); ok {
+				s.reauth = colab.NewReauthManager(rc, s.window)
+			}
+		}
 	}
 	for _, sl := range deps.Config.Slots {
 		cands := make([]CandidateSpec, len(sl.Candidates))
@@ -125,14 +142,16 @@ func NewService(deps ServiceDeps) *Service {
 			}
 		}
 		s.slots = append(s.slots, SlotSpec{
-			ID:               sl.ID,
-			Role:             sl.Role,
-			TargetCount:      max(1, sl.TargetCount),
-			Candidates:       cands,
-			JoinTailscale:    sl.JoinTailscale,
-			KeepaliveEnabled: sl.KeepaliveEnabled,
-			AssignedNodeIDs:  []string{},
-			State:            "hunting",
+			ID:                sl.ID,
+			Role:              sl.Role,
+			Priority:          sl.Priority,
+			ReserveColabQuota: sl.ReserveColabQuota,
+			TargetCount:       max(1, sl.TargetCount),
+			Candidates:        cands,
+			JoinTailscale:     sl.JoinTailscale,
+			KeepaliveEnabled:  sl.KeepaliveEnabled,
+			AssignedNodeIDs:   []string{},
+			State:             "hunting",
 		})
 	}
 
@@ -142,6 +161,26 @@ func NewService(deps ServiceDeps) *Service {
 		_ = s.loadState()
 	}
 	return s
+}
+
+func sleepWithContext(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return nil
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
+}
+
+func (s *Service) providers() (AutoDLBackend, TailscaleBackend) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.autodl, s.tailscale
 }
 
 // DemoMode reports whether Service runs in synthetic demo mode.
@@ -237,7 +276,27 @@ func (s *Service) Overview(ctx context.Context) Overview {
 			Tailnet:    "-",
 		}
 	} else {
+		ad, ts := s.providers()
 		winIdx, nextWin, tripped, tripReason, _ := s.window.Status()
+		authExp, authMsg := s.window.AuthStatus()
+		authState := "ok"
+		if s.colabCLI == nil {
+			authState = "unconfigured"
+		} else if s.reauth != nil {
+			st := s.reauth.Status()
+			authState = st.Status
+			if st.Message != "" {
+				authMsg = st.Message
+			}
+		} else if authExp {
+			authState = "expired"
+		}
+		reservedCnt := 0
+		for _, sl := range slotsCopy {
+			if sl.ReserveColabQuota {
+				reservedCnt++
+			}
+		}
 		nextWinStr := ""
 		if !nextWin.IsZero() {
 			nextWinStr = utcISO(nextWin)
@@ -245,6 +304,10 @@ func (s *Service) Overview(ctx context.Context) Overview {
 		ov.Colab = ColabOverview{
 			Channel:               "colab-cli",
 			Configured:            s.colabCLI != nil,
+			AuthStatus:            authState,
+			AuthMessage:           authMsg,
+			MaxActiveSessions:     max(1, s.cfg.Colab.MaxActiveSessions),
+			ReservedSlots:         reservedCnt,
 			CircuitBreakerTripped: tripped,
 			CircuitBreakerReason:  tripReason,
 			WindowIndex:           winIdx,
@@ -257,15 +320,28 @@ func (s *Service) Overview(ctx context.Context) Overview {
 				ov.Colab.BalanceCU = usage.BalanceCU
 				ov.Colab.RateCUPerHr = usage.RateCUPerHr
 				ov.Colab.ActiveAssignments = usage.ActiveAssignments
+				if s.reauth != nil {
+					s.reauth.MarkHealthy()
+				} else {
+					s.window.ClearAuthExpired()
+				}
+				if ov.Colab.AuthStatus != "awaiting_code" {
+					ov.Colab.AuthStatus = "ok"
+					ov.Colab.AuthMessage = ""
+				}
+			} else if errors.Is(err, colab.ErrAuthExpired) {
+				s.handleColabAuthExpired(err)
+				ov.Colab.AuthStatus = "expired"
+				ov.Colab.AuthMessage = err.Error()
 			}
 		}
 
 		ov.AutoDL = AutoDLOverview{
 			Channel:    "openapi",
-			Configured: s.autodl != nil && s.autodl.Configured(),
+			Configured: ad != nil && ad.Configured(),
 		}
 		if ov.AutoDL.Configured {
-			if bal, err := s.autodl.GetWalletBalance(ctx); err == nil {
+			if bal, err := ad.GetWalletBalance(ctx); err == nil {
 				ov.AutoDL.AvailableYuan = bal.AvailableYuan()
 				ov.AutoDL.AssetsMilliYuan = bal.Assets
 				ov.AutoDL.BlockedMilliYuan = bal.BlockedAsset
@@ -273,10 +349,13 @@ func (s *Service) Overview(ctx context.Context) Overview {
 			}
 		}
 
+		s.mu.RLock()
+		tailnet := s.cfg.Tailscale.Tailnet
+		s.mu.RUnlock()
 		ov.Tailscale = TailOverview{
 			Channel:    "oauth-v2+userspace",
-			Configured: s.tailscale != nil && s.tailscale.Configured(),
-			Tailnet:    s.cfg.Tailscale.Tailnet,
+			Configured: ts != nil && ts.Configured(),
+			Tailnet:    tailnet,
 		}
 	}
 
@@ -351,10 +430,23 @@ func (s *Service) Nodes(ctx context.Context) []Node {
 	return out
 }
 
+func (s *Service) handleColabAuthExpired(err error) {
+	if err == nil {
+		return
+	}
+	if s.reauth != nil {
+		s.reauth.SyncFromError(err)
+	} else {
+		s.window.MarkAuthExpired(err.Error())
+	}
+	s.events.Publish("colab_auth_expired", "colab", "", "", "error", "Colab CLI OAuth credentials expired or missing", err.Error())
+}
+
 func (s *Service) syncLiveNodes(ctx context.Context) error {
+	ad, ts := s.providers()
 	var tsByHostname map[string]tailscale.Device
-	if s.tailscale != nil && s.tailscale.Configured() {
-		if devs, err := s.tailscale.ListDevices(ctx); err == nil {
+	if ts != nil && ts.Configured() {
+		if devs, err := ts.ListDevices(ctx); err == nil {
 			tsByHostname = make(map[string]tailscale.Device, len(devs))
 			for _, d := range devs {
 				tsByHostname[strings.ToLower(d.Hostname)] = d
@@ -423,8 +515,8 @@ func (s *Service) syncLiveNodes(ctx context.Context) error {
 		}
 	}
 
-	if s.autodl != nil && s.autodl.Configured() {
-		if instances, err := s.autodl.ListAllInstancesPro(ctx); err == nil {
+	if ad != nil && ad.Configured() {
+		if instances, err := ad.ListAllInstancesPro(ctx); err == nil {
 			s.mu.Lock()
 			for _, inst := range instances {
 				id := "autodl:" + inst.UUID
@@ -502,12 +594,13 @@ func (s *Service) PoolsStock(ctx context.Context, regions []string) (PoolsStockR
 		}, nil
 	}
 
+	ad, _ := s.providers()
 	var outAutoDL []StockEntry
-	if s.autodl != nil && s.autodl.Configured() {
+	if ad != nil && ad.Configured() {
 		if len(regions) == 0 {
 			regions = s.cfg.AutoDL.DefaultRegions
 		}
-		items, err := s.autodl.ScanRegionsStock(ctx, regions, autodl.RegionGPUStockRequest{})
+		items, err := ad.ScanRegionsStock(ctx, regions, autodl.RegionGPUStockRequest{})
 		if err != nil {
 			return PoolsStockResponse{}, err
 		}
@@ -602,10 +695,11 @@ func (s *Service) TailscaleDevices(ctx context.Context) ([]TailscaleDeviceView, 
 		sort.Slice(out, func(i, j int) bool { return out[i].Hostname < out[j].Hostname })
 		return out, nil
 	}
-	if s.tailscale == nil || !s.tailscale.Configured() {
+	_, ts := s.providers()
+	if ts == nil || !ts.Configured() {
 		return []TailscaleDeviceView{}, nil
 	}
-	devs, err := s.tailscale.ListDevices(ctx)
+	devs, err := ts.ListDevices(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -627,6 +721,240 @@ func (s *Service) TailscaleDevices(ctx context.Context) ([]TailscaleDeviceView, 
 		})
 	}
 	return out, nil
+}
+
+// ProvidersAuthStatus inspects Colab CLI OAuth, AutoDL OpenAPI token, and Tailscale OAuth configuration health.
+func (s *Service) ProvidersAuthStatus(ctx context.Context) ProvidersAuthResponse {
+	if s.demoMode {
+		s.mu.RLock()
+		col := s.demoOverviewColab
+		ad := s.demoOverviewAutoDL
+		s.mu.RUnlock()
+		return ProvidersAuthResponse{
+			Colab: colab.ReauthStatus{
+				Status:   col.AuthStatus,
+				AuthMode: "oauth2",
+				Message:  col.AuthMessage,
+			},
+			AutoDL: AutoDLAuthView{
+				Status:        "ok",
+				Configured:    ad.Configured,
+				AvailableYuan: ad.AvailableYuan,
+			},
+			Tailscale: TailscaleAuthView{
+				Status:     "ok",
+				Configured: true,
+				Tailnet:    "-",
+			},
+		}
+	}
+
+	ad, ts := s.providers()
+	res := ProvidersAuthResponse{}
+
+	if s.colabCLI == nil {
+		res.Colab = colab.ReauthStatus{Status: "unconfigured"}
+	} else {
+		if s.reauth != nil {
+			res.Colab = s.reauth.Status()
+		} else {
+			res.Colab = colab.ReauthStatus{Status: "ok", AuthMode: "oauth2"}
+		}
+		if res.Colab.Status != "awaiting_code" {
+			if _, err := s.colabCLI.Usage(ctx); err == nil {
+				if s.reauth != nil {
+					s.reauth.MarkHealthy()
+					res.Colab = s.reauth.Status()
+				} else {
+					s.window.ClearAuthExpired()
+					res.Colab.Status = "ok"
+					res.Colab.Message = ""
+				}
+			} else if errors.Is(err, colab.ErrAuthExpired) {
+				s.handleColabAuthExpired(err)
+				if s.reauth != nil {
+					res.Colab = s.reauth.Status()
+				} else {
+					res.Colab = colab.ReauthStatus{Status: "expired", AuthMode: "oauth2", Message: err.Error()}
+				}
+			}
+		}
+	}
+
+	if ad == nil || !ad.Configured() {
+		res.AutoDL = AutoDLAuthView{Status: "unconfigured"}
+	} else if bal, err := ad.GetWalletBalance(ctx); err != nil {
+		res.AutoDL = AutoDLAuthView{Status: "invalid", Configured: true, Message: err.Error()}
+	} else {
+		res.AutoDL = AutoDLAuthView{Status: "ok", Configured: true, AvailableYuan: bal.AvailableYuan()}
+	}
+
+	s.mu.RLock()
+	tailnet := s.cfg.Tailscale.Tailnet
+	s.mu.RUnlock()
+	if ts == nil || !ts.Configured() {
+		res.Tailscale = TailscaleAuthView{Status: "unconfigured", Tailnet: tailnet}
+	} else {
+		res.Tailscale = TailscaleAuthView{Status: "ok", Configured: true, Tailnet: tailnet}
+	}
+	return res
+}
+
+// StartColabReauth initiates an interactive Google OAuth consent flow for expired/rotating colab-cli tokens.
+func (s *Service) StartColabReauth(ctx context.Context, force bool) (colab.ReauthStatus, error) {
+	if s.demoMode {
+		return colab.ReauthStatus{
+			Status:   "awaiting_code",
+			AuthMode: "oauth2",
+			AuthURL:  "https://accounts.google.com/o/oauth2/auth?client_id=demo-colab-cli&redirect_uri=https://sdk.cloud.google.com/applicationdefaultauthcode.html&response_type=code&demo=1",
+			Message:  "Demo mode: paste any non-empty code (e.g. demo-ok) to simulate completion.",
+		}, nil
+	}
+	if s.reauth == nil {
+		return colab.ReauthStatus{Status: "unconfigured"}, fmt.Errorf("colab CLI re-auth manager not available")
+	}
+	st, err := s.reauth.Start(ctx, force)
+	if err == nil && st.Status == "awaiting_code" {
+		s.events.Publish("colab_reauth_started", "colab", "", "", "info", "Started Colab OAuth consent flow; awaiting authorization code", "")
+	}
+	return st, err
+}
+
+// CompleteColabReauth exchanges the user's Google authorization code and verifies `colab usage`.
+func (s *Service) CompleteColabReauth(ctx context.Context, code string) (colab.UsageInfo, error) {
+	if strings.TrimSpace(code) == "" {
+		return colab.UsageInfo{}, fmt.Errorf("authorization code is required")
+	}
+	if s.demoMode {
+		s.mu.Lock()
+		s.demoOverviewColab.AuthStatus = "ok"
+		s.demoOverviewColab.AuthMessage = ""
+		u := colab.UsageInfo{
+			BalanceCU:         s.demoOverviewColab.BalanceCU,
+			RateCUPerHr:       s.demoOverviewColab.RateCUPerHr,
+			ActiveAssignments: s.demoOverviewColab.ActiveAssignments,
+		}
+		s.mu.Unlock()
+		s.events.Publish("colab_reauth_ok", "colab", "", "", "info", "Colab OAuth re-authenticated cleanly (demo)", "")
+		return u, nil
+	}
+	if s.reauth == nil {
+		return colab.UsageInfo{}, fmt.Errorf("colab CLI re-auth manager not available")
+	}
+	usage, err := s.reauth.Complete(ctx, code)
+	if err != nil {
+		return colab.UsageInfo{}, err
+	}
+	s.events.Publish("colab_reauth_ok", "colab", "", "", "info", fmt.Sprintf("Colab OAuth re-authenticated (balance %.2f CU)", usage.BalanceCU), "")
+	return usage, nil
+}
+
+// UpdateCredentials hot-swaps AutoDL and/or Tailscale OAuth credentials in memory without restarting the daemon.
+func (s *Service) UpdateCredentials(req UpdateCredentialsRequest) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	var updated []string
+	if tok := strings.TrimSpace(req.AutoDLToken); tok != "" {
+		s.cfg.AutoDL.Token = config.SecretString(tok)
+		if !s.demoMode {
+			s.autodl = autodl.NewClient(tok, autodl.WithBaseURL(s.cfg.AutoDL.BaseURL))
+		}
+		updated = append(updated, "autodl_token")
+	}
+
+	cid := strings.TrimSpace(req.TailscaleClientID)
+	csec := strings.TrimSpace(req.TailscaleClientSecret)
+	tnet := strings.TrimSpace(req.TailscaleTailnet)
+	if cid != "" || csec != "" || tnet != "" {
+		if cid != "" {
+			s.cfg.Tailscale.OAuthClientID = config.SecretString(cid)
+		}
+		if csec != "" {
+			s.cfg.Tailscale.OAuthSecret = config.SecretString(csec)
+		}
+		if tnet != "" {
+			s.cfg.Tailscale.Tailnet = tnet
+		}
+		if !s.demoMode {
+			s.tailscale = tailscale.NewClient(
+				s.cfg.Tailscale.Tailnet,
+				s.cfg.Tailscale.OAuthClientID.Value(),
+				s.cfg.Tailscale.OAuthSecret.Value(),
+				tailscale.WithBaseURL(s.cfg.Tailscale.BaseURL),
+			)
+		}
+		updated = append(updated, "tailscale_oauth")
+	}
+	if len(updated) == 0 {
+		return fmt.Errorf("no credentials provided to update")
+	}
+	s.events.Publish("credentials_updated", "system", "", "", "info", "Updated runtime provider credentials in memory", strings.Join(updated, ", "))
+	return nil
+}
+
+func (s *Service) mintTailscaleParams(ctx context.Context, base tailscale.BootstrapParams, join bool, name, provider string, tags []string) (tailscale.BootstrapParams, error) {
+	params := base
+	_, ts := s.providers()
+	if join && ts != nil && ts.Configured() {
+		mk, err := ts.MintAuthKey(ctx, tailscale.MintKeyRequest{
+			Description:   fmt.Sprintf("gpufleet %s (%s)", name, provider),
+			Tags:          tags,
+			ExpirySeconds: s.cfg.Tailscale.AuthKeyExpirySec,
+			Reusable:      false,
+			Ephemeral:     true,
+			Preauthorized: true,
+		})
+		if err != nil {
+			return params, fmt.Errorf("mint tailscale auth key: %w", err)
+		}
+		params.AuthKey = mk.Key
+	}
+	return params, nil
+}
+
+func (s *Service) attachColabSessionNode(ctx context.Context, sess colab.SessionInfo, slotID, role string, joinTailscale bool, tags []string, baseTSParams tailscale.BootstrapParams) Node {
+	if joinTailscale {
+		tsParams, mintErr := s.mintTailscaleParams(ctx, baseTSParams, true, sess.Name, "colab", tags)
+		if mintErr != nil {
+			s.events.Publish("tailscale_warn", "colab", "colab:"+sess.Name, slotID, "warn", "Colab Tailscale key mint failed", mintErr.Error())
+		} else {
+			pyBoot := tailscale.RenderColabPythonBootstrap(tsParams, tsParams.AuthKey == "")
+			if _, execErr := s.colabCLI.ExecCode(ctx, sess.Name, pyBoot, 180); execErr != nil {
+				s.events.Publish("tailscale_warn", "colab", "colab:"+sess.Name, slotID, "warn", "Colab Tailscale userspace join failed", execErr.Error())
+			} else {
+				s.events.Publish("tailscale_ready", "colab", "colab:"+sess.Name, slotID, "info", "Colab joined tailnet via userspace-networking", baseTSParams.Hostname)
+			}
+		}
+	}
+
+	node := Node{
+		ID:           "colab:" + sess.Name,
+		Name:         sess.Name,
+		Provider:     "colab",
+		ProviderID:   sess.Endpoint,
+		SlotID:       slotID,
+		Role:         role,
+		Status:       "running",
+		GPUModel:     "Colab " + sess.Hardware,
+		GPUCount:     1,
+		VRAMGB:       estimateColabVRAM(sess.Hardware),
+		Region:       "colab-managed",
+		MachineShape: sess.MachineShape,
+		Currency:     "CU",
+		Keepalive:    KeepaliveNodeState{Enabled: true, State: "INIT"},
+		Tailscale: TailscaleNodeState{
+			Enabled:  joinTailscale,
+			Hostname: baseTSParams.Hostname,
+			Mode:     "userspace",
+		},
+		CreatedAt: utcISO(s.nowFn()),
+	}
+	s.mu.Lock()
+	s.nodes[node.ID] = &node
+	s.mu.Unlock()
+	s.saveState()
+	return node
 }
 
 // Provision provisions one compute node manually (or simulates creation in --demo mode) and optionally joins Tailscale.
@@ -656,31 +984,14 @@ func (s *Service) Provision(ctx context.Context, req ProvisionRequest) (Provisio
 		return s.provisionDemo(req, tsHostname, previewShell)
 	}
 
-	mintTS := func() (tailscale.BootstrapParams, error) {
-		params := baseTSParams
-		if req.JoinTailscale && s.tailscale != nil && s.tailscale.Configured() {
-			mk, err := s.tailscale.MintAuthKey(ctx, tailscale.MintKeyRequest{
-				Description:   fmt.Sprintf("gpufleet %s (%s)", req.Name, req.Provider),
-				Tags:          req.TailscaleTags,
-				ExpirySeconds: s.cfg.Tailscale.AuthKeyExpirySec,
-				Reusable:      false,
-				Ephemeral:     true,
-				Preauthorized: true,
-			})
-			if err != nil {
-				return params, fmt.Errorf("mint tailscale auth key: %w", err)
-			}
-			params.AuthKey = mk.Key
-		}
-		return params, nil
-	}
+	ad, _ := s.providers()
 
 	switch strings.ToLower(req.Provider) {
 	case "autodl":
-		if s.autodl == nil || !s.autodl.Configured() {
+		if ad == nil || !ad.Configured() {
 			return ProvisionResponse{}, fmt.Errorf("autodl developer token not configured")
 		}
-		bal, err := s.autodl.GetWalletBalance(ctx)
+		bal, err := ad.GetWalletBalance(ctx)
 		if err == nil && bal.AvailableYuan() < s.cfg.AutoDL.MinBalanceYuan {
 			return ProvisionResponse{}, fmt.Errorf("autodl balance %.2f CNY below min floor %.2f CNY", bal.AvailableYuan(), s.cfg.AutoDL.MinBalanceYuan)
 		}
@@ -703,7 +1014,7 @@ func (s *Service) Provision(ctx context.Context, req ProvisionRequest) (Provisio
 		}
 		startCmd := req.BootstrapCmd
 		if req.JoinTailscale {
-			tsParams, err := mintTS()
+			tsParams, err := s.mintTailscaleParams(ctx, baseTSParams, true, req.Name, req.Provider, req.TailscaleTags)
 			if err != nil {
 				return ProvisionResponse{}, err
 			}
@@ -714,7 +1025,7 @@ func (s *Service) Provision(ctx context.Context, req ProvisionRequest) (Provisio
 				startCmd = bootstrapShell
 			}
 		}
-		uuid, err := s.autodl.CreateInstancePro(ctx, autodl.CreateInstanceProRequest{
+		uuid, err := ad.CreateInstancePro(ctx, autodl.CreateInstanceProRequest{
 			DataCenterList:       dcs,
 			ReqGPUAmount:         1,
 			ExpandSystemDiskByGB: 0,
@@ -750,7 +1061,7 @@ func (s *Service) Provision(ctx context.Context, req ProvisionRequest) (Provisio
 			},
 			CreatedAt: utcISO(s.nowFn()),
 		}
-		if snap, snapErr := s.autodl.GetInstanceProSnapshot(ctx, uuid); snapErr == nil {
+		if snap, snapErr := ad.GetInstanceProSnapshot(ctx, uuid); snapErr == nil {
 			node.Status = autodl.StatusRunning
 			node.SSHCommand = snap.SSHCommand
 			node.Region = snap.RegionSign
@@ -784,10 +1095,13 @@ func (s *Service) Provision(ctx context.Context, req ProvisionRequest) (Provisio
 		if err != nil {
 			rec.LastOutcome = err.Error()
 			s.window.RecordProbe(rec)
-			if errors.Is(err, colab.ErrCircuitBreaker) {
+			switch {
+			case errors.Is(err, colab.ErrAuthExpired):
+				s.handleColabAuthExpired(err)
+			case errors.Is(err, colab.ErrCircuitBreaker):
 				s.window.TripBreaker(err.Error())
 				s.events.Publish("circuit_breaker", "colab", "", req.AssignToSlotID, "error", "Colab CLI tripped anti-risk circuit breaker", err.Error())
-			} else {
+			default:
 				s.events.Publish("probe_unavailable", "colab", "", req.AssignToSlotID, "warn", "Colab CLI returned pool unavailable", err.Error())
 			}
 			return ProvisionResponse{}, err
@@ -795,46 +1109,7 @@ func (s *Service) Provision(ctx context.Context, req ProvisionRequest) (Provisio
 		rec.LastOutcome = "Session READY"
 		s.window.RecordProbe(rec)
 
-		if req.JoinTailscale {
-			tsParams, mintErr := mintTS()
-			if mintErr != nil {
-				s.events.Publish("tailscale_warn", "colab", "colab:"+sess.Name, req.AssignToSlotID, "warn", "Colab Tailscale key mint failed", mintErr.Error())
-			} else {
-				pyBoot := tailscale.RenderColabPythonBootstrap(tsParams, tsParams.AuthKey == "")
-				if _, execErr := s.colabCLI.ExecCode(ctx, sess.Name, pyBoot, 180); execErr != nil {
-					s.events.Publish("tailscale_warn", "colab", "colab:"+sess.Name, req.AssignToSlotID, "warn", "Colab Tailscale userspace join failed", execErr.Error())
-				} else {
-					s.events.Publish("tailscale_ready", "colab", "colab:"+sess.Name, req.AssignToSlotID, "info", "Colab joined tailnet via userspace-networking", tsHostname)
-				}
-			}
-		}
-
-		node := Node{
-			ID:           "colab:" + sess.Name,
-			Name:         sess.Name,
-			Provider:     "colab",
-			ProviderID:   sess.Endpoint,
-			SlotID:       req.AssignToSlotID,
-			Role:         req.Role,
-			Status:       "running",
-			GPUModel:     "Colab " + sess.Hardware,
-			GPUCount:     1,
-			VRAMGB:       estimateColabVRAM(sess.Hardware),
-			Region:       "colab-managed",
-			MachineShape: sess.MachineShape,
-			Currency:     "CU",
-			Keepalive:    KeepaliveNodeState{Enabled: true, State: "INIT"},
-			Tailscale: TailscaleNodeState{
-				Enabled:  req.JoinTailscale,
-				Hostname: tsHostname,
-				Mode:     "userspace",
-			},
-			CreatedAt: utcISO(s.nowFn()),
-		}
-		s.mu.Lock()
-		s.nodes[node.ID] = &node
-		s.mu.Unlock()
-		s.saveState()
+		node := s.attachColabSessionNode(ctx, sess, req.AssignToSlotID, req.Role, req.JoinTailscale, req.TailscaleTags, baseTSParams)
 		s.events.Publish("provision_ok", "colab", node.ID, req.AssignToSlotID, "info", fmt.Sprintf("Acquired Colab session %s (%s)", sess.Name, sess.Hardware), "")
 		return ProvisionResponse{OK: true, Node: node, BootstrapScript: previewShell}, nil
 
@@ -933,6 +1208,8 @@ func (s *Service) NodeAction(ctx context.Context, nodeID string, action string) 
 		return s.nodeActionDemo(nodeID, nodeCopy, action)
 	}
 
+	ad, ts := s.providers()
+
 	switch action {
 	case "ping_keepalive":
 		if nodeCopy.Provider != "colab" || s.keepalive == nil {
@@ -954,10 +1231,10 @@ func (s *Service) NodeAction(ctx context.Context, nodeID string, action string) 
 		return ActionResponse{OK: true, Action: action, Node: &nodeCopy, Steps: []string{"colab ls ok", "colab exec ok"}}, nil
 
 	case "power_off":
-		if nodeCopy.Provider != "autodl" || s.autodl == nil {
+		if nodeCopy.Provider != "autodl" || ad == nil {
 			return ActionResponse{}, fmt.Errorf("power_off supported on AutoDL instances")
 		}
-		if err := s.autodl.PowerOffInstancePro(ctx, nodeCopy.ProviderID); err != nil {
+		if err := ad.PowerOffInstancePro(ctx, nodeCopy.ProviderID); err != nil {
 			return ActionResponse{}, err
 		}
 		s.mu.Lock()
@@ -971,10 +1248,10 @@ func (s *Service) NodeAction(ctx context.Context, nodeID string, action string) 
 		return ActionResponse{OK: true, Action: action, Node: &nodeCopy, Steps: []string{"power_off requested"}}, nil
 
 	case "power_on":
-		if nodeCopy.Provider != "autodl" || s.autodl == nil {
+		if nodeCopy.Provider != "autodl" || ad == nil {
 			return ActionResponse{}, fmt.Errorf("power_on supported on AutoDL instances")
 		}
-		if _, err := s.autodl.PowerOnInstancePro(ctx, nodeCopy.ProviderID, ""); err != nil {
+		if _, err := ad.PowerOnInstancePro(ctx, nodeCopy.ProviderID, ""); err != nil {
 			return ActionResponse{}, err
 		}
 		s.mu.Lock()
@@ -990,12 +1267,12 @@ func (s *Service) NodeAction(ctx context.Context, nodeID string, action string) 
 	case "safe_release":
 		var steps []string
 		if nodeCopy.Provider == "autodl" {
-			if s.autodl == nil {
+			if ad == nil {
 				return ActionResponse{}, fmt.Errorf("autodl client unavailable")
 			}
 			var err error
 			poll := time.Duration(max(1, s.cfg.AutoDL.PollIntervalSec)) * time.Second
-			steps, err = s.autodl.SafeReleaseInstancePro(ctx, nodeCopy.ProviderID, poll, func(step string) {
+			steps, err = ad.SafeReleaseInstancePro(ctx, nodeCopy.ProviderID, poll, func(step string) {
 				s.mu.Lock()
 				if n := s.nodes[nodeID]; n != nil {
 					n.LifecycleStep = step
@@ -1021,8 +1298,8 @@ func (s *Service) NodeAction(ctx context.Context, nodeID string, action string) 
 			}
 			steps = append(steps, "colab stop ok")
 		}
-		if nodeCopy.Tailscale.DeviceID != "" && s.tailscale != nil && s.tailscale.Configured() {
-			if err := s.tailscale.DeleteDevice(ctx, nodeCopy.Tailscale.DeviceID); err == nil {
+		if nodeCopy.Tailscale.DeviceID != "" && ts != nil && ts.Configured() {
+			if err := ts.DeleteDevice(ctx, nodeCopy.Tailscale.DeviceID); err == nil {
 				steps = append(steps, "tailscale device removed")
 			} else {
 				steps = append(steps, "tailscale delete skipped: "+err.Error())
@@ -1037,10 +1314,10 @@ func (s *Service) NodeAction(ctx context.Context, nodeID string, action string) 
 		return ActionResponse{OK: true, Action: action, Steps: steps}, nil
 
 	case "rejoin_tailscale":
-		if nodeCopy.Provider != "colab" || s.colabCLI == nil || s.tailscale == nil || !s.tailscale.Configured() {
+		if nodeCopy.Provider != "colab" || s.colabCLI == nil || ts == nil || !ts.Configured() {
 			return ActionResponse{}, fmt.Errorf("rejoin_tailscale requires configured Colab CLI and Tailscale OAuth")
 		}
-		mk, err := s.tailscale.MintAuthKey(ctx, tailscale.MintKeyRequest{
+		mk, err := ts.MintAuthKey(ctx, tailscale.MintKeyRequest{
 			Description:   "gpufleet rejoin " + nodeCopy.Name,
 			Tags:          s.cfg.Tailscale.DefaultTags,
 			ExpirySeconds: s.cfg.Tailscale.AuthKeyExpirySec,
@@ -1132,7 +1409,38 @@ func (s *Service) detachNodeFromSlotsLocked(nodeID string) {
 	}
 }
 
-// Reconcile evaluates all desired SlotSpecs, prunes dead node references, and runs the ordered candidate waterfall.
+func (s *Service) adoptSlotOrphan(ctx context.Context, sl SlotSpec, allowedGPUs []string) (*Node, error) {
+	if s.colabCLI == nil || len(allowedGPUs) == 0 {
+		return nil, nil
+	}
+	sessName := sl.ID + "-colab"
+	sess, err := s.colabCLI.AdoptOrphanSession(ctx, sessName, allowedGPUs)
+	if err != nil {
+		if errors.Is(err, colab.ErrAuthExpired) {
+			s.handleColabAuthExpired(err)
+		}
+		return nil, err
+	}
+	if sess == nil {
+		return nil, nil
+	}
+	tsHostname := sanitizeHostname(fmt.Sprintf("%s-colab-%s", s.cfg.Tailscale.HostnamePrefix, sess.Name))
+	baseTSParams := tailscale.BootstrapParams{
+		Hostname:        tsHostname,
+		Provider:        "colab",
+		Tags:            append([]string(nil), s.cfg.Tailscale.DefaultTags...),
+		SOCKS5Port:      s.cfg.Tailscale.SOCKS5Port,
+		HTTPProxyPort:   s.cfg.Tailscale.HTTPProxyPort,
+		PreferUserspace: s.cfg.Tailscale.PreferUserspace,
+	}
+	node := s.attachColabSessionNode(ctx, *sess, sl.ID, sl.Role, sl.JoinTailscale, baseTSParams.Tags, baseTSParams)
+	s.events.Publish("orphan_adopted", "colab", node.ID, sl.ID, "info", fmt.Sprintf("Adopted orphan Colab runtime %s (%s) into %s", sess.Endpoint, sess.Hardware, sess.Name), "")
+	return &node, nil
+}
+
+// Reconcile evaluates slots by priority DESC, reserves Colab concurrency slots for reserved learners,
+// adopts orphan Colab allocations before new probes, short-circuits 503-exhausted pools within a window,
+// and falls back across the ordered waterfall cleanly.
 func (s *Service) Reconcile(ctx context.Context) ReconcileResult {
 	now := s.nowFn()
 	nowStr := utcISO(now)
@@ -1144,6 +1452,10 @@ func (s *Service) Reconcile(ctx context.Context) ReconcileResult {
 	s.mu.Lock()
 	slots := append([]SlotSpec(nil), s.slots...)
 	s.mu.Unlock()
+
+	sort.SliceStable(slots, func(i, j int) bool {
+		return slots[i].Priority > slots[j].Priority
+	})
 
 	if !s.demoMode && s.keepalive != nil {
 		s.mu.RLock()
@@ -1165,18 +1477,26 @@ func (s *Service) Reconcile(ctx context.Context) ReconcileResult {
 
 	var colabUsage colab.UsageInfo
 	var hasColabUsage bool
+	windowAllowed := s.demoMode || s.window.AllowWindow(now)
+
 	if !s.demoMode && s.colabCLI != nil {
 		if u, err := s.colabCLI.Usage(ctx); err == nil {
 			colabUsage = u
 			hasColabUsage = true
+			if s.reauth != nil {
+				s.reauth.MarkHealthy()
+			} else {
+				s.window.ClearAuthExpired()
+			}
+		} else if errors.Is(err, colab.ErrAuthExpired) {
+			s.handleColabAuthExpired(err)
+			windowAllowed = false
 		}
 	}
 
-	windowAllowed := s.demoMode || s.window.AllowWindow(now)
-	var probedColabThisPass bool
-
+	// Pre-prune assigned node IDs and count unsatisfied slots that reserve Colab concurrency quota.
+	reservedUnsatisfied := 0
 	for idx, sl := range slots {
-		// Prune released/lost node IDs and auto-match nodes tagged with SlotID.
 		s.mu.RLock()
 		var validIDs []string
 		seen := make(map[string]bool)
@@ -1198,7 +1518,30 @@ func (s *Service) Reconcile(ctx context.Context) ReconcileResult {
 		if len(validIDs) >= max(1, sl.TargetCount) {
 			sl.State = "satisfied"
 			sl.LastError = ""
-			slots[idx] = sl
+		} else if sl.ReserveColabQuota {
+			reservedUnsatisfied++
+		}
+		slots[idx] = sl
+	}
+
+	activeColab := 0
+	if hasColabUsage {
+		activeColab = colabUsage.ActiveAssignments
+	} else {
+		s.mu.RLock()
+		for _, n := range s.nodes {
+			if n != nil && n.Provider == "colab" && (n.Status == "running" || n.Status == "starting") {
+				activeColab++
+			}
+		}
+		s.mu.RUnlock()
+	}
+
+	ad, _ := s.providers()
+	var probedColabThisPass bool
+
+	for idx, sl := range slots {
+		if sl.State == "satisfied" {
 			continue
 		}
 
@@ -1211,12 +1554,62 @@ func (s *Service) Reconcile(ctx context.Context) ReconcileResult {
 			continue
 		}
 
+		var slotColabGPUs []string
+		for _, c := range sl.Candidates {
+			if strings.ToLower(c.Provider) == "colab" && strings.TrimSpace(c.GPU) != "" {
+				slotColabGPUs = append(slotColabGPUs, strings.ToUpper(strings.TrimSpace(c.GPU)))
+			}
+		}
+
+		var triedOrphan bool
 		var provisioned bool
 		var lastErr string
 		for _, cand := range sl.Candidates {
 			switch strings.ToLower(cand.Provider) {
 			case "colab":
-				if !windowAllowed || s.colabCLI == nil {
+				if s.colabCLI == nil {
+					continue
+				}
+				if !triedOrphan {
+					triedOrphan = true
+					if adopted, adoptErr := s.adoptSlotOrphan(ctx, sl, slotColabGPUs); adoptErr == nil && adopted != nil {
+						sl.AssignedNodeIDs = append(sl.AssignedNodeIDs, adopted.ID)
+						sl.State = "satisfied"
+						sl.LastError = ""
+						actions = append(actions, "adopted:"+adopted.ID)
+						if sl.ReserveColabQuota && reservedUnsatisfied > 0 {
+							reservedUnsatisfied--
+						}
+						if activeColab == 0 {
+							activeColab = 1
+						}
+						provisioned = true
+					} else if errors.Is(adoptErr, colab.ErrAuthExpired) {
+						windowAllowed = false
+						lastErr = adoptErr.Error()
+					}
+					if provisioned {
+						break
+					}
+				}
+
+				otherReserved := reservedUnsatisfied
+				if sl.ReserveColabQuota && otherReserved > 0 {
+					otherReserved--
+				}
+				allowedActive := max(1, s.cfg.Colab.MaxActiveSessions) - otherReserved
+				if activeColab >= allowedActive {
+					lastErr = fmt.Sprintf("Colab concurrency slot reserved for higher-priority slots (active=%d allowed=%d)", activeColab, allowedActive)
+					continue
+				}
+				if !windowAllowed {
+					if exp, reason := s.window.AuthStatus(); exp && reason != "" {
+						lastErr = reason
+					}
+					continue
+				}
+				if s.window.IsExhaustedInWindow(cand.GPU, cand.HighMem) {
+					lastErr = fmt.Sprintf("Colab %s pool already 503-exhausted in current 15m window", strings.ToUpper(cand.GPU))
 					continue
 				}
 				if hasColabUsage && colabUsage.BalanceCU < s.cfg.Colab.MinBalanceCU {
@@ -1225,6 +1618,7 @@ func (s *Service) Reconcile(ctx context.Context) ReconcileResult {
 				}
 				probedColabThisPass = true
 				sessName := sl.ID + "-colab"
+				tProbe := s.nowFn()
 				resp, err := s.Provision(ctx, ProvisionRequest{
 					Provider:       "colab",
 					Name:           sessName,
@@ -1234,43 +1628,70 @@ func (s *Service) Reconcile(ctx context.Context) ReconcileResult {
 					JoinTailscale:  sl.JoinTailscale,
 					AssignToSlotID: sl.ID,
 				})
+				elapsedProbe := s.nowFn().Sub(tProbe)
 				if err == nil {
 					sl.AssignedNodeIDs = append(sl.AssignedNodeIDs, resp.Node.ID)
 					sl.State = "satisfied"
 					sl.LastError = ""
 					actions = append(actions, "provisioned:"+resp.Node.ID)
+					activeColab++
+					if sl.ReserveColabQuota && reservedUnsatisfied > 0 {
+						reservedUnsatisfied--
+					}
 					provisioned = true
 				} else {
 					lastErr = err.Error()
-					if errors.Is(err, colab.ErrCircuitBreaker) {
+					switch {
+					case errors.Is(err, colab.ErrAuthExpired):
 						windowAllowed = false
+					case errors.Is(err, colab.ErrCircuitBreaker):
+						windowAllowed = false
+					case errors.Is(err, colab.ErrPoolUnavailable):
+						s.window.MarkExhausted(cand.GPU, cand.HighMem)
+						if elapsedProbe >= 20*time.Second && s.cfg.Colab.Post503ReconcileSec > 0 {
+							_ = s.post503WaitFn(ctx, time.Duration(s.cfg.Colab.Post503ReconcileSec)*time.Second)
+							if ghost, _ := s.adoptSlotOrphan(ctx, sl, slotColabGPUs); ghost != nil {
+								sl.AssignedNodeIDs = append(sl.AssignedNodeIDs, ghost.ID)
+								sl.State = "satisfied"
+								sl.LastError = ""
+								actions = append(actions, "adopted_post_503:"+ghost.ID)
+								activeColab++
+								if sl.ReserveColabQuota && reservedUnsatisfied > 0 {
+									reservedUnsatisfied--
+								}
+								provisioned = true
+							}
+						}
 					}
 				}
 			case "autodl":
-				if s.autodl == nil || !s.autodl.Configured() {
+				if ad == nil || !ad.Configured() {
 					continue
 				}
-				if err := s.checkAutoDLStockAndPrice(ctx, cand); err != nil {
+				if err := s.checkAutoDLStockAndPrice(ctx, ad, cand); err != nil {
 					lastErr = err.Error()
 					continue
 				}
 				instName := sl.ID + "-autodl"
 				resp, err := s.Provision(ctx, ProvisionRequest{
-					Provider:         "autodl",
-					Name:             instName,
-					Role:             sl.Role,
-					GPUSpec:          cand.GPU,
-					Region:           cand.Region,
-					ImageUUID:        cand.ImageUUID,
-					MaxPriceYuanHr:   cand.MaxPriceYuan,
-					JoinTailscale:    sl.JoinTailscale,
-					AssignToSlotID:   sl.ID,
+					Provider:       "autodl",
+					Name:           instName,
+					Role:           sl.Role,
+					GPUSpec:        cand.GPU,
+					Region:         cand.Region,
+					ImageUUID:      cand.ImageUUID,
+					MaxPriceYuanHr: cand.MaxPriceYuan,
+					JoinTailscale:  sl.JoinTailscale,
+					AssignToSlotID: sl.ID,
 				})
 				if err == nil {
 					sl.AssignedNodeIDs = append(sl.AssignedNodeIDs, resp.Node.ID)
 					sl.State = "satisfied"
 					sl.LastError = ""
 					actions = append(actions, "provisioned:"+resp.Node.ID)
+					if sl.ReserveColabQuota && reservedUnsatisfied > 0 {
+						reservedUnsatisfied--
+					}
 					provisioned = true
 				} else {
 					lastErr = err.Error()
@@ -1305,7 +1726,7 @@ func (s *Service) Reconcile(ctx context.Context) ReconcileResult {
 	}
 }
 
-func (s *Service) checkAutoDLStockAndPrice(ctx context.Context, cand CandidateSpec) error {
+func (s *Service) checkAutoDLStockAndPrice(ctx context.Context, ad AutoDLBackend, cand CandidateSpec) error {
 	regions := s.cfg.AutoDL.DefaultRegions
 	if cand.Region != "" {
 		regions = []string{cand.Region}
@@ -1314,7 +1735,7 @@ func (s *Service) checkAutoDLStockAndPrice(ctx context.Context, cand CandidateSp
 	if cand.MaxPriceYuan > 0 {
 		priceMaxMilli = int(cand.MaxPriceYuan * 1000)
 	}
-	items, err := s.autodl.ScanRegionsStock(ctx, regions, autodl.RegionGPUStockRequest{
+	items, err := ad.ScanRegionsStock(ctx, regions, autodl.RegionGPUStockRequest{
 		PriceMaxMilli: priceMaxMilli,
 	})
 	if err != nil {

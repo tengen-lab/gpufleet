@@ -15,16 +15,19 @@ type ProbeRecord struct {
 	ElapsedMS   int64     `json:"elapsed_ms"`
 }
 
-// WindowScheduler tracks 15-minute slot pacing and hard circuit-breaker latches for Colab probing.
+// WindowScheduler tracks 15-minute slot pacing, per-window pool exhaustion, and auth/breaker latches.
 type WindowScheduler struct {
-	gridSec     float64
-	minWaitSec  float64
-	mu          sync.RWMutex
-	windowIndex int
-	nextWindow  time.Time
-	tripped     bool
-	tripReason  string
-	probes      map[string]ProbeRecord
+	gridSec        float64
+	minWaitSec     float64
+	mu             sync.RWMutex
+	windowIndex    int
+	nextWindow     time.Time
+	tripped        bool
+	tripReason     string
+	authExpired    bool
+	authMessage    string
+	probes         map[string]ProbeRecord
+	exhaustedInWin map[string]int
 }
 
 // NewWindowScheduler initializes a low-frequency 15-minute window coordinator matching colab_hub_b safety defaults.
@@ -33,10 +36,18 @@ func NewWindowScheduler(gridSec int) *WindowScheduler {
 		gridSec = 900
 	}
 	return &WindowScheduler{
-		gridSec:    float64(gridSec),
-		minWaitSec: 420.0,
-		probes:     make(map[string]ProbeRecord),
+		gridSec:        float64(gridSec),
+		minWaitSec:     420.0,
+		probes:         make(map[string]ProbeRecord),
+		exhaustedInWin: make(map[string]int),
 	}
+}
+
+func tierKey(gpu string, highMem bool) string {
+	if highMem {
+		return gpu + ":hm"
+	}
+	return gpu
 }
 
 // NextBoundaryTarget computes the next probe window slightly past a 15-minute UTC boundary (+offsetSec).
@@ -56,7 +67,7 @@ func (w *WindowScheduler) NextBoundaryTarget(now time.Time, jitterOffsetSec floa
 func (w *WindowScheduler) AllowWindow(now time.Time) bool {
 	w.mu.RLock()
 	defer w.mu.RUnlock()
-	if w.tripped {
+	if w.tripped || w.authExpired {
 		return false
 	}
 	return w.nextWindow.IsZero() || !now.Before(w.nextWindow)
@@ -69,6 +80,44 @@ func (w *WindowScheduler) AdvanceWindow(now time.Time, jitterOffsetSec float64) 
 	w.windowIndex++
 	w.nextWindow = w.NextBoundaryTarget(now, jitterOffsetSec)
 	return w.windowIndex, w.nextWindow
+}
+
+// MarkExhausted records that a GPU tier returned 503 during the current probe window.
+func (w *WindowScheduler) MarkExhausted(gpu string, highMem bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.exhaustedInWin[tierKey(gpu, highMem)] = w.windowIndex
+}
+
+// IsExhaustedInWindow returns true if a GPU tier already hit 503 in the active window.
+func (w *WindowScheduler) IsExhaustedInWindow(gpu string, highMem bool) bool {
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+	recorded, exists := w.exhaustedInWin[tierKey(gpu, highMem)]
+	return exists && recorded == w.windowIndex
+}
+
+// MarkAuthExpired halts probes due to expired Google OAuth credentials (separate from circuit breaker).
+func (w *WindowScheduler) MarkAuthExpired(reason string) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.authExpired = true
+	w.authMessage = reason
+}
+
+// ClearAuthExpired re-enables Colab window probing after successful OAuth re-authentication.
+func (w *WindowScheduler) ClearAuthExpired() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.authExpired = false
+	w.authMessage = ""
+}
+
+// AuthStatus reports whether Colab CLI credentials are flagged as expired.
+func (w *WindowScheduler) AuthStatus() (expired bool, reason string) {
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+	return w.authExpired, w.authMessage
 }
 
 // TripBreaker halts further automated Colab assignment calls until explicitly reset by the operator.
@@ -91,11 +140,7 @@ func (w *WindowScheduler) ResetBreaker() {
 func (w *WindowScheduler) RecordProbe(rec ProbeRecord) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	key := rec.GPU
-	if rec.HighMem {
-		key += ":hm"
-	}
-	w.probes[key] = rec
+	w.probes[tierKey(rec.GPU, rec.HighMem)] = rec
 }
 
 // Status returns current window index, next scheduled probe time, circuit breaker status, and probe map.

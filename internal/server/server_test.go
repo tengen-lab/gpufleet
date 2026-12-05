@@ -9,9 +9,11 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
-	"github.com/zhiyue/gpufleet/internal/config"
-	"github.com/zhiyue/gpufleet/internal/fleet"
+	"github.com/tengen-lab/gpufleet/internal/auth"
+	"github.com/tengen-lab/gpufleet/internal/config"
+	"github.com/tengen-lab/gpufleet/internal/fleet"
 )
 
 func TestDemoServerEndpointsAndSSE(t *testing.T) {
@@ -95,5 +97,104 @@ func TestDemoServerEndpointsAndSSE(t *testing.T) {
 	}
 	if !sawEvent {
 		t.Fatalf("expected fleet_event over SSE stream")
+	}
+}
+
+func TestAuthMiddlewareOTPVerifyExpiredModalAndProviderReauth(t *testing.T) {
+	now := time.Unix(1700000000, 0).UTC()
+	cfg := config.DefaultConfig()
+	svc := fleet.NewService(fleet.ServiceDeps{Config: cfg, DemoMode: true})
+	authMgr, err := auth.NewManager(auth.ManagerConfig{
+		Enabled:       true,
+		DemoMode:      true,
+		Secret:        "unit-test-secret-key-32-chars-minimum",
+		AllowedEmails: []string{"zhiyue@tengen.test"},
+		SessionTTL:    24 * time.Hour,
+		NowFunc:       func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	srv := NewWithAuth(svc, "", cfg.Tailscale.DefaultTags, authMgr)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// Unauthenticated protected request must fail with 401 unauthenticated.
+	resp, err := http.Get(ts.URL + "/api/v1/overview")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 before login, got %d", resp.StatusCode)
+	}
+
+	// Send OTP -> returns demo_code in demo mode without Resend key.
+	scResp, err := http.Post(ts.URL+"/api/v1/auth/send-code", "application/json", strings.NewReader(`{"email":"zhiyue@tengen.test"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var scOut struct {
+		OK       bool   `json:"ok"`
+		DemoCode string `json:"demo_code"`
+	}
+	if err := json.NewDecoder(scResp.Body).Decode(&scOut); err != nil {
+		t.Fatal(err)
+	}
+	scResp.Body.Close()
+	if scResp.StatusCode != http.StatusOK || scOut.DemoCode == "" {
+		t.Fatalf("send-code failed: status=%d out=%+v", scResp.StatusCode, scOut)
+	}
+
+	// Verify OTP -> receives HttpOnly session cookie.
+	vcResp, err := http.Post(ts.URL+"/api/v1/auth/verify-code", "application/json", strings.NewReader(`{"email":"zhiyue@tengen.test","code":"`+scOut.DemoCode+`"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cookies := vcResp.Cookies()
+	vcResp.Body.Close()
+	if vcResp.StatusCode != http.StatusOK || len(cookies) == 0 {
+		t.Fatalf("verify-code failed: status=%d cookies=%d", vcResp.StatusCode, len(cookies))
+	}
+
+	// Use session cookie to query provider auth health & simulate Colab reauth start/complete.
+	reqAuth, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/v1/providers/auth", nil)
+	reqAuth.AddCookie(cookies[0])
+	paResp, err := http.DefaultClient.Do(reqAuth)
+	if err != nil {
+		t.Fatal(err)
+	}
+	paResp.Body.Close()
+	if paResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on /api/v1/providers/auth with cookie, got %d", paResp.StatusCode)
+	}
+
+	reqStart, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/providers/colab/auth/start", strings.NewReader(`{"force":true}`))
+	reqStart.AddCookie(cookies[0])
+	rsResp, err := http.DefaultClient.Do(reqStart)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rsOut map[string]any
+	_ = json.NewDecoder(rsResp.Body).Decode(&rsOut)
+	rsResp.Body.Close()
+	if rsResp.StatusCode != http.StatusOK || rsOut["status"] != "awaiting_code" {
+		t.Fatalf("expected awaiting_code, got %+v", rsOut)
+	}
+
+	// Advance clock beyond SessionTTL -> API returns session_expired=true + expired_email!
+	now = now.Add(48 * time.Hour)
+	reqExp, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/v1/overview", nil)
+	reqExp.AddCookie(cookies[0])
+	expResp, err := http.DefaultClient.Do(reqExp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var expBody map[string]any
+	_ = json.NewDecoder(expResp.Body).Decode(&expBody)
+	expResp.Body.Close()
+	if expResp.StatusCode != http.StatusUnauthorized || expBody["session_expired"] != true || expBody["expired_email"] != "zhiyue@tengen.test" {
+		t.Fatalf("expected 401 session_expired payload, got status=%d body=%+v", expResp.StatusCode, expBody)
 	}
 }

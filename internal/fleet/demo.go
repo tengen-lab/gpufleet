@@ -14,9 +14,12 @@ func seedDemoData(s *Service) {
 	s.demoOverviewColab = ColabOverview{
 		Channel:           "colab-cli",
 		Configured:        true,
+		AuthStatus:        "ok",
 		BalanceCU:         2006.72,
 		RateCUPerHr:       5.46,
 		ActiveAssignments: 2,
+		MaxActiveSessions: 3,
+		ReservedSlots:     1,
 		WindowIndex:       14,
 		NextWindowAt:      utcISO(now.Add(10 * time.Minute)),
 		PacingGridSec:     900,
@@ -140,15 +143,17 @@ func seedDemoData(s *Service) {
 
 	s.slots = []SlotSpec{
 		{
-			ID:               "slot-learner",
-			Role:             "learner",
-			TargetCount:      1,
-			JoinTailscale:    true,
-			KeepaliveEnabled: true,
-			AssignedNodeIDs:  []string{},
-			State:            "hunting",
-			LastAttemptAt:    tsPrev,
-			LastError:        "Colab G4/A100/H100 returned 503 Service Unavailable; waiting next 15m window",
+			ID:                "slot-learner",
+			Role:              "learner",
+			Priority:          100,
+			ReserveColabQuota: true,
+			TargetCount:       1,
+			JoinTailscale:     true,
+			KeepaliveEnabled:  true,
+			AssignedNodeIDs:   []string{},
+			State:             "hunting",
+			LastAttemptAt:     tsPrev,
+			LastError:         "Colab G4/A100/H100 returned 503 Service Unavailable; waiting next 15m window",
 			Candidates: []CandidateSpec{
 				{Provider: "colab", GPU: "G4"},
 				{Provider: "colab", GPU: "A100", HighMem: true},
@@ -159,6 +164,7 @@ func seedDemoData(s *Service) {
 		{
 			ID:               "slot-evaluator",
 			Role:             "evaluator",
+			Priority:         60,
 			TargetCount:      1,
 			JoinTailscale:    true,
 			KeepaliveEnabled: true,
@@ -172,6 +178,7 @@ func seedDemoData(s *Service) {
 		{
 			ID:               "slot-actor",
 			Role:             "actor",
+			Priority:         40,
 			TargetCount:      1,
 			JoinTailscale:    true,
 			KeepaliveEnabled: true,
@@ -186,6 +193,7 @@ func seedDemoData(s *Service) {
 		{
 			ID:               "slot-burst",
 			Role:             "actor",
+			Priority:         30,
 			TargetCount:      1,
 			JoinTailscale:    true,
 			KeepaliveEnabled: false,

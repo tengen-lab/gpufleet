@@ -31,15 +31,29 @@ func (s SecretString) Value() string {
 	return string(s)
 }
 
-// Config defines control-plane runtime settings across providers.
+// Config defines control-plane runtime settings across providers and web auth.
 type Config struct {
 	ListenAddr string          `json:"listen_addr"`
 	StateFile  string          `json:"state_file"`
 	WebDir     string          `json:"web_dir"`
+	Auth       AuthConfig      `json:"auth"`
 	Colab      ColabConfig     `json:"colab"`
 	AutoDL     AutoDLConfig    `json:"autodl"`
 	Tailscale  TailscaleConfig `json:"tailscale"`
 	Slots      []SlotConfig    `json:"slots"`
+}
+
+// AuthConfig configures passwordless Resend email OTP + Magic Link login and sliding sessions.
+type AuthConfig struct {
+	Enabled         bool         `json:"enabled"`
+	Secret          SecretString `json:"secret,omitempty"`
+	SecretRef       string       `json:"secret_ref,omitempty"`
+	PublicURL       string       `json:"public_url"`
+	ResendAPIKey    SecretString `json:"resend_api_key,omitempty"`
+	ResendAPIKeyRef string       `json:"resend_api_key_ref,omitempty"`
+	ResendFromEmail string       `json:"resend_from_email"`
+	AllowedEmails   []string     `json:"allowed_emails"`
+	SessionTTLHours int          `json:"session_ttl_hours"`
 }
 
 // ColabConfig configures official `colab` CLI execution and anti-risk-control pacing.
@@ -48,8 +62,10 @@ type ColabConfig struct {
 	Auth                  string  `json:"auth"`
 	SessionsConfig        string  `json:"sessions_config"`
 	MinBalanceCU          float64 `json:"min_balance_cu"`
+	MaxActiveSessions     int     `json:"max_active_sessions"`
 	PacingGridSec         int     `json:"pacing_grid_sec"`
 	MinProbeGapSec        int     `json:"min_probe_gap_sec"`
+	Post503ReconcileSec   int     `json:"post_503_reconcile_sec"`
 	KeepaliveLSInterval   int     `json:"keepalive_ls_interval_sec"`
 	KeepaliveExecInterval int     `json:"keepalive_exec_interval_sec"`
 	LostConfirmations     int     `json:"lost_confirmations"`
@@ -84,12 +100,14 @@ type TailscaleConfig struct {
 
 // SlotConfig declares a desired GPU slot and ordered waterfall candidates.
 type SlotConfig struct {
-	ID               string            `json:"id"`
-	Role             string            `json:"role"`
-	TargetCount      int               `json:"target_count"`
-	JoinTailscale    bool              `json:"join_tailscale"`
-	KeepaliveEnabled bool              `json:"keepalive_enabled"`
-	Candidates       []CandidateConfig `json:"candidates"`
+	ID                string            `json:"id"`
+	Role              string            `json:"role"`
+	Priority          int               `json:"priority,omitempty"`
+	ReserveColabQuota bool              `json:"reserve_colab_quota,omitempty"`
+	TargetCount       int               `json:"target_count"`
+	JoinTailscale     bool              `json:"join_tailscale"`
+	KeepaliveEnabled  bool              `json:"keepalive_enabled"`
+	Candidates        []CandidateConfig `json:"candidates"`
 }
 
 // CandidateConfig defines one fallback step inside a desired compute slot.
@@ -113,12 +131,20 @@ func DefaultConfig() Config {
 		ListenAddr: "127.0.0.1:8090",
 		StateFile:  stateFile,
 		WebDir:     "web/dist",
+		Auth: AuthConfig{
+			Enabled:         false,
+			PublicURL:       "http://127.0.0.1:8090",
+			ResendFromEmail: "GPUFleet <noreply@notifications.atoma.one>",
+			SessionTTLHours: 720,
+		},
 		Colab: ColabConfig{
 			Bin:                   "colab",
 			Auth:                  "oauth2",
 			MinBalanceCU:          80.0,
+			MaxActiveSessions:     3,
 			PacingGridSec:         900,
 			MinProbeGapSec:        12,
+			Post503ReconcileSec:   18,
 			KeepaliveLSInterval:   180,
 			KeepaliveExecInterval: 900,
 			LostConfirmations:     2,
@@ -205,6 +231,46 @@ func (c *Config) ApplyEnv() {
 	}
 	if v := strings.TrimSpace(os.Getenv("TAILSCALE_OAUTH_CLIENT_SECRET_REF")); v != "" {
 		c.Tailscale.OAuthSecretRef = v
+	}
+	if v := strings.TrimSpace(os.Getenv("GPUFLEET_AUTH_SECRET")); v != "" {
+		c.Auth.Secret = SecretString(v)
+	}
+	if v := strings.TrimSpace(os.Getenv("GPUFLEET_AUTH_SECRET_REF")); v != "" {
+		c.Auth.SecretRef = v
+	}
+	if v := strings.TrimSpace(os.Getenv("GPUFLEET_PUBLIC_URL")); v != "" {
+		c.Auth.PublicURL = v
+	}
+	if v := strings.TrimSpace(os.Getenv("RESEND_API_KEY")); v != "" {
+		c.Auth.ResendAPIKey = SecretString(v)
+	}
+	if v := strings.TrimSpace(os.Getenv("RESEND_API_KEY_REF")); v != "" {
+		c.Auth.ResendAPIKeyRef = v
+	}
+	if v := strings.TrimSpace(os.Getenv("RESEND_FROM_EMAIL")); v != "" {
+		c.Auth.ResendFromEmail = v
+	}
+	if v := strings.TrimSpace(os.Getenv("GPUFLEET_ALLOWED_EMAILS")); v != "" {
+		var emails []string
+		for _, part := range strings.Split(v, ",") {
+			if e := strings.ToLower(strings.TrimSpace(part)); e != "" {
+				emails = append(emails, e)
+			}
+		}
+		if len(emails) > 0 {
+			c.Auth.AllowedEmails = emails
+		}
+	}
+	explicitAuth := strings.ToLower(strings.TrimSpace(os.Getenv("GPUFLEET_AUTH_ENABLED")))
+	switch explicitAuth {
+	case "true", "1", "yes":
+		c.Auth.Enabled = true
+	case "false", "0", "no":
+		c.Auth.Enabled = false
+	default:
+		if c.Auth.ResendAPIKey != "" || c.Auth.ResendAPIKeyRef != "" || len(c.Auth.AllowedEmails) > 0 {
+			c.Auth.Enabled = true
+		}
 	}
 }
 

@@ -1,10 +1,13 @@
 package colab
 
 import (
+	"bufio"
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
 	"regexp"
 	"strconv"
@@ -61,20 +64,22 @@ type CreateSessionRequest struct {
 	HighMem     bool
 }
 
-// Anti-risk-control domain errors classified from `colab` CLI output.
+// Anti-risk-control and authentication domain errors classified from `colab` CLI output.
 var (
-	ErrCircuitBreaker  = errors.New("colab: circuit breaker triggered (401/403/412/429)")
+	ErrCircuitBreaker  = errors.New("colab: circuit breaker triggered (403/412/429)")
+	ErrAuthExpired     = errors.New("colab: google oauth credentials expired or missing")
 	ErrEntitlement     = errors.New("colab: account lacks entitlement for requested accelerator")
 	ErrPoolUnavailable = errors.New("colab: accelerator pool unavailable (503/timeout)")
 	ErrPacingBlocked   = errors.New("colab: minimum probe gap not yet elapsed")
 )
 
 var (
-	balanceRe = regexp.MustCompile(`Current balance:\s*([0-9]+(?:\.[0-9]+)?)`)
-	rateRe    = regexp.MustCompile(`Usage rate:\s*([0-9]+(?:\.[0-9]+)?)`)
-	activeRe  = regexp.MustCompile(`Active assignments:\s*(\d+)`)
-	sessionRe = regexp.MustCompile(`^\[([^\]]+)\]\s+([^\s|]+)\s*\|\s*Hardware:\s*([^|]+)\|\s*Shape:\s*([^|]+)\|\s*Variant:\s*(.+)$`)
-	breakerRe = regexp.MustCompile(`(?i)(TooManyAssignmentsError|Allocation refused|Precondition Failed|Too Many Requests|Unauthorized|Forbidden|abusive|has been blocked|\b(401|403|412|429)\b)`)
+	balanceRe     = regexp.MustCompile(`Current balance:\s*([0-9]+(?:\.[0-9]+)?)`)
+	rateRe        = regexp.MustCompile(`Usage rate:\s*([0-9]+(?:\.[0-9]+)?)`)
+	activeRe      = regexp.MustCompile(`Active assignments:\s*(\d+)`)
+	sessionRe     = regexp.MustCompile(`^\[([^\]]+)\]\s+([^\s|]+)\s*\|\s*Hardware:\s*([^|]+)\|\s*Shape:\s*([^|]+)\|\s*Variant:\s*(.+)$`)
+	authExpiredRe = regexp.MustCompile(`(?i)(To authorize colab-cli|Enter the authorization code|RefreshError|invalid_grant|No valid default credentials|token has been expired or revoked|\b401\b|Unauthorized|EOF when reading a line)`)
+	breakerRe     = regexp.MustCompile(`(?i)(TooManyAssignmentsError|Allocation refused|Precondition Failed|Too Many Requests|Forbidden|abusive|has been blocked|\b(403|412|429)\b)`)
 )
 
 // highMemSingleShapeAccel matches accelerators in colab-cli's HIGH_MEM_ONLY_ACCELERATORS set.
@@ -167,6 +172,61 @@ func NewCLIClient(bin, auth, sessionsConfig string, opts ...CLIOption) *CLIClien
 	return c
 }
 
+// Bin returns the configured `colab` binary name or path.
+func (c *CLIClient) Bin() string { return c.bin }
+
+// AuthMode returns the configured authentication strategy ("oauth2" or "adc").
+func (c *CLIClient) AuthMode() string {
+	if c.auth == "" {
+		return "oauth2"
+	}
+	return c.auth
+}
+
+// SessionsConfig returns the custom session store path, if any.
+func (c *CLIClient) SessionsConfig() string { return c.sessionsConfig }
+
+// Runner returns the underlying CommandRunner.
+func (c *CLIClient) Runner() CommandRunner { return c.runner }
+
+func classifyCLIError(combined string) error {
+	if authExpiredRe.MatchString(combined) {
+		return fmt.Errorf("%w: %s", ErrAuthExpired, combined)
+	}
+	if breakerRe.MatchString(combined) {
+		return fmt.Errorf("%w: %s", ErrCircuitBreaker, combined)
+	}
+	return nil
+}
+
+// ResolvePythonInterpreter locates the Python interpreter from `c.bin`'s shebang, defaulting to python3.
+func (c *CLIClient) ResolvePythonInterpreter() string {
+	binPath, err := exec.LookPath(c.bin)
+	if err != nil {
+		return "python3"
+	}
+	f, err := os.Open(binPath)
+	if err != nil {
+		return "python3"
+	}
+	defer f.Close()
+	sc := bufio.NewScanner(f)
+	if sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if strings.HasPrefix(line, "#!") {
+			shebang := strings.TrimSpace(strings.TrimPrefix(line, "#!"))
+			fields := strings.Fields(shebang)
+			if len(fields) > 0 {
+				if fields[0] == "/usr/bin/env" && len(fields) > 1 {
+					return fields[1]
+				}
+				return fields[0]
+			}
+		}
+	}
+	return "python3"
+}
+
 // buildArgs places colab global options strictly BEFORE the subcommand per colab-cli Typer rules.
 func (c *CLIClient) buildArgs(subcmd ...string) []string {
 	var args []string
@@ -197,8 +257,8 @@ func (c *CLIClient) runSubcmd(ctx context.Context, stdin string, subcmd ...strin
 func (c *CLIClient) Usage(ctx context.Context) (UsageInfo, error) {
 	stdout, stderr, err := c.runSubcmd(ctx, "", "usage")
 	combined := strings.TrimSpace(stdout + "\n" + stderr)
-	if breakerRe.MatchString(combined) {
-		return UsageInfo{}, fmt.Errorf("%w: %s", ErrCircuitBreaker, combined)
+	if classified := classifyCLIError(combined); classified != nil {
+		return UsageInfo{}, classified
 	}
 	if err != nil {
 		return UsageInfo{}, fmt.Errorf("colab usage failed: %w (%s)", err, combined)
@@ -220,8 +280,8 @@ func (c *CLIClient) Usage(ctx context.Context) (UsageInfo, error) {
 func (c *CLIClient) Sessions(ctx context.Context) ([]SessionInfo, error) {
 	stdout, stderr, err := c.runSubcmd(ctx, "", "sessions")
 	combined := strings.TrimSpace(stdout + "\n" + stderr)
-	if breakerRe.MatchString(combined) {
-		return nil, fmt.Errorf("%w: %s", ErrCircuitBreaker, combined)
+	if classified := classifyCLIError(combined); classified != nil {
+		return nil, classified
 	}
 	if err != nil {
 		return nil, fmt.Errorf("colab sessions failed: %w (%s)", err, combined)
@@ -244,6 +304,116 @@ func (c *CLIClient) Sessions(ctx context.Context) ([]SessionInfo, error) {
 		})
 	}
 	return sessions, nil
+}
+
+const adoptOrphanPyScript = `import json, sys
+from colab_cli.common import AuthProvider, state
+from colab_cli.state import SessionState
+cfg, session_name, allowed_raw, auth_mode = sys.argv[1], sys.argv[2], json.loads(sys.argv[3]), sys.argv[4]
+pref = {str(a).upper(): i for i, a in enumerate(allowed_raw)}
+state.auth_provider = AuthProvider.ADC if auth_mode.lower() == "adc" else AuthProvider.OAUTH2
+if cfg:
+    state.config_path = cfg
+local = state.store.list()
+known_other = {s.endpoint for k, s in local.items() if k != session_name and s.endpoint}
+assignments = state.client.list_assignments()
+orphans = [
+    a for a in assignments
+    if a.endpoint not in known_other and (not pref or str(a.accelerator.value).upper() in pref)
+]
+if not orphans:
+    print("NO_ORPHAN")
+    raise SystemExit(0)
+target = sorted(orphans, key=lambda a: pref.get(str(a.accelerator.value).upper(), 99))[0]
+s = SessionState(
+    name=session_name,
+    token=target.runtime_proxy_info.token,
+    url=target.runtime_proxy_info.url,
+    endpoint=target.endpoint,
+    token_expires_at=target.runtime_proxy_info.expires_at(),
+    variant=target.variant.name,
+    accelerator=target.accelerator.value,
+    machine_shape=target.machine_shape.name,
+)
+state.store.add(s)
+print("ADOPTED:" + json.dumps({
+    "name": s.name,
+    "endpoint": s.endpoint,
+    "hardware": s.accelerator,
+    "machine_shape": s.machine_shape,
+    "variant": s.variant,
+}))`
+
+// AdoptOrphanSession binds any unassigned server runtime matching allowedGPUs into `sessionName`.
+func (c *CLIClient) AdoptOrphanSession(ctx context.Context, sessionName string, allowedGPUs []string) (*SessionInfo, error) {
+	if strings.TrimSpace(sessionName) == "" {
+		return nil, fmt.Errorf("colab adopt: session name is required")
+	}
+	sessions, err := c.Sessions(ctx)
+	if err != nil {
+		return nil, err
+	}
+	allowedSet := make(map[string]bool, len(allowedGPUs))
+	for _, g := range allowedGPUs {
+		if u := strings.ToUpper(strings.TrimSpace(g)); u != "" {
+			allowedSet[u] = true
+		}
+	}
+	var hasMatchingOrphan bool
+	for _, s := range sessions {
+		if !s.Orphan {
+			continue
+		}
+		if len(allowedSet) == 0 || allowedSet[strings.ToUpper(strings.TrimSpace(s.Hardware))] {
+			hasMatchingOrphan = true
+			break
+		}
+	}
+	if !hasMatchingOrphan {
+		return nil, nil
+	}
+
+	allowedJSON, _ := json.Marshal(allowedGPUs)
+	pyBin := c.ResolvePythonInterpreter()
+	stdout, stderr, err := c.runner.Run(
+		ctx,
+		pyBin,
+		[]string{"-c", adoptOrphanPyScript, c.sessionsConfig, sessionName, string(allowedJSON), c.AuthMode()},
+		c.defaultEnv(),
+		"",
+	)
+	combined := strings.TrimSpace(stdout + "\n" + stderr)
+	if classified := classifyCLIError(combined); classified != nil {
+		return nil, classified
+	}
+	if err != nil {
+		return nil, fmt.Errorf("colab adopt orphan (%s): %w (%s)", sessionName, err, combined)
+	}
+	for _, line := range strings.Split(stdout, "\n") {
+		trim := strings.TrimSpace(line)
+		if !strings.HasPrefix(trim, "ADOPTED:") {
+			continue
+		}
+		var payload struct {
+			Name         string `json:"name"`
+			Endpoint     string `json:"endpoint"`
+			Hardware     string `json:"hardware"`
+			MachineShape string `json:"machine_shape"`
+			Variant      string `json:"variant"`
+		}
+		if err := json.Unmarshal([]byte(strings.TrimPrefix(trim, "ADOPTED:")), &payload); err != nil {
+			return nil, fmt.Errorf("parse adopted orphan payload: %w", err)
+		}
+		return &SessionInfo{
+			Name:         payload.Name,
+			Endpoint:     payload.Endpoint,
+			Hardware:     payload.Hardware,
+			MachineShape: payload.MachineShape,
+			Variant:      payload.Variant,
+			Orphan:       false,
+		}, nil
+	}
+	return nil, nil
 }
 
 // CreateSession requests one GPU runtime through official `colab new` while enforcing anti-risk-control pacing.
@@ -290,8 +460,8 @@ func (c *CLIClient) CreateSession(ctx context.Context, req CreateSessionRequest)
 		}, nil
 	}
 
-	if breakerRe.MatchString(combined) {
-		return SessionInfo{}, fmt.Errorf("%w: %s", ErrCircuitBreaker, combined)
+	if classified := classifyCLIError(combined); classified != nil {
+		return SessionInfo{}, classified
 	}
 	if strings.Contains(combined, "Backend rejected accelerator") || strings.Contains(combined, "may not have quota") {
 		return SessionInfo{}, fmt.Errorf("%w: %s", ErrEntitlement, combined)
@@ -310,6 +480,9 @@ func (c *CLIClient) ListDir(ctx context.Context, sessionName, remotePath string)
 	stdout, stderr, err := c.runSubcmd(ctx, "", "ls", "-s", sessionName, remotePath)
 	combined := strings.TrimSpace(stdout + "\n" + stderr)
 	if err != nil {
+		if classified := classifyCLIError(combined); classified != nil {
+			return combined, fmt.Errorf("colab ls (%s): %w", sessionName, classified)
+		}
 		return combined, fmt.Errorf("colab ls (%s): %w (%s)", sessionName, err, combined)
 	}
 	return stdout, nil
@@ -324,6 +497,9 @@ func (c *CLIClient) ExecCode(ctx context.Context, sessionName, pythonCode string
 	stdout, stderr, err := c.runSubcmd(ctx, pythonCode, sub...)
 	combined := strings.TrimSpace(stdout + "\n" + stderr)
 	if err != nil {
+		if classified := classifyCLIError(combined); classified != nil {
+			return combined, fmt.Errorf("colab exec (%s): %w", sessionName, classified)
+		}
 		return combined, fmt.Errorf("colab exec (%s): %w (%s)", sessionName, err, combined)
 	}
 	return stdout, nil

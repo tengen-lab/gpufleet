@@ -8,7 +8,7 @@
 
 | 平台 | 接入通道 | 防风控与可靠性策略 |
 |---|---|---|
-| **Google Colab** | 官方 `colab` CLI 子进程（`usage`, `sessions`, `new`, `ls`, `exec`, `stop`） | 绝不直连未公开的 `/tun/m/*`；强制 `COLAB_CLI_ASSIGN_RETRIES=0`；15 分钟窗口栅格 + 候选项 `>=12s` 间隔；`401/403/412/429` 硬熔断；保活模块通过受限接口物理隔离 `stop` |
+| **Google Colab** | 官方 `colab` CLI 子进程（`usage`, `sessions`, `new`, `ls`, `exec`, `stop`） | 绝不直连未公开的 `/tun/m/*`；强制 `COLAB_CLI_ASSIGN_RETRIES=0`；15 分钟窗口栅格 + 同窗 503 短路 + 20s+ 超时 503 后等待 18s 检查幽灵分配 + 孤儿（`[?]`）优先接管 + 高优主训槽位并发配额预留；`403/412/429` 硬熔断；Google OAuth 过期独立识别走 Web Re-Auth；保活器 30s 降级快试且物理隔离 `stop` |
 | **AutoDL** | 官方开发者 OpenAPI（`https://api.autodl.com/api/v1/dev/*`） | 毫元精度计算可用余额与价格上限；`GET` 严格走 Query String；释放统一走 `power_off -> shutdown -> release` 安全状态机 |
 | **Tailscale** | 官方 OAuth v2 API + 容器端 `tailscaled` | 本地 OAuth Client 换取短期 Access Token，签发 10 分钟一次性预授权 Ephemeral AuthKey；容器内自动使用 `--tun=userspace-networking`（`1055` SOCKS5 / `1056` HTTP 代理）；释放节点时同步从 tailnet 删除设备 |
 
@@ -51,9 +51,12 @@
   "colab": {
     "channel": "colab-cli",
     "configured": true,
+    "auth_status": "ok",
     "balance_cu": 2006.72,
     "rate_cu_per_hr": 5.46,
     "active_assignments": 2,
+    "max_active_sessions": 3,
+    "reserved_slots": 1,
     "circuit_breaker_tripped": false,
     "circuit_breaker_reason": "",
     "window_index": 14,
@@ -225,6 +228,8 @@ Query 参数：`?regions=westDC2,westDC3,beijingDC2,neimengDC1`（省略时使�
     {
       "id": "slot-learner",
       "role": "learner",
+      "priority": 100,
+      "reserve_colab_quota": true,
       "target_count": 1,
       "candidates": [
         {"provider": "colab", "gpu": "G4", "high_mem": false},
@@ -270,3 +275,21 @@ Query 参数：`?regions=westDC2,westDC3,beijingDC2,neimengDC1`（省略时使�
   "detail": "ls_ok=48 exec_ok=10"
 }
 ```
+
+### 2.11 平台邮箱登录与过期原位续期（Resend OTP + Magic Link）
+
+当 `auth.enabled = true`（配置 `RESEND_API_KEY` / `GPUFLEET_ALLOWED_EMAILS` / `GPUFLEET_AUTH_ENABLED=true` 或启动 `--require-auth`）时，`/api/v1/health` 与 `/api/v1/auth/*` 外的所有 API 均受会话保护：
+
+- `GET /api/v1/auth/session`：返回 `authenticated`, `auth_required`, `session_expired`, `expired_email`, `user`, `expires_at`, `resend_configured`, `demo_mode`；若已登录且经过 >=25% 有效期（默认 30 天滑动窗口），自动在响应头下发续期 `Set-Cookie: gpufleet_session=...`。
+- `POST /api/v1/auth/send-code` (`{"email": "..."}`)：首名验证邮箱自动入驻（若未配置静态 `allowed_emails`），触发 Resend 邮件同时发送 6 位数字验证码与 Magic Link（`--demo` 且未配 Resend Key 时返回 `demo_code`）。
+- `POST /api/v1/auth/verify-code` (`{"email": "...", "code": "123456"}`)：校验成功下发 `HttpOnly; SameSite=Lax` 会话 Cookie。
+- `GET /api/v1/auth/verify?token=...`：邮件内 Magic Link 一键直登并 `302` 重定向至 `/`。
+- `POST /api/v1/auth/refresh` / `POST /api/v1/auth/logout`。
+- 受保护接口检测到曾签发且签名合法但已过期/注销的 Cookie 时返回 `HTTP 401`：`{"ok": false, "error": "authentication required", "code": "session_expired", "session_expired": true, "expired_email": "..."}`，方便前端在不卸载当前页草稿的前提下原位弹出邮箱验证码续期窗。
+
+### 2.12 云端凭据健康与 Colab OAuth 过期重连
+
+- `GET /api/v1/providers/auth`：聚合检测 Colab OAuth（`ok | expired | awaiting_code | unconfigured | error`）、AutoDL OpenAPI Token 与 Tailscale OAuth 凭据健康状态。
+- `POST /api/v1/providers/colab/auth/start` (`{"force": bool}`)：拉起官方 Google OAuth `InstalledAppFlow`（`REMOTE_REDIRECT_URI`），返回可直接打开授权的 `auth_url`。
+- `POST /api/v1/providers/colab/auth/complete` (`{"code": "..."}`)：提交 Google 返回的 authorization code，写入本地 keyring 后自动运行 `colab usage` 验证并恢复 `WindowScheduler` 探测许可。
+- `PUT /api/v1/providers/credentials`：在线热更新内存中的 AutoDL Token 或 Tailscale OAuth 凭据（不落盘明文、不重启服务）。

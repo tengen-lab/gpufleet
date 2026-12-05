@@ -9,16 +9,18 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
 
-	"github.com/zhiyue/gpufleet/internal/autodl"
-	"github.com/zhiyue/gpufleet/internal/colab"
-	"github.com/zhiyue/gpufleet/internal/config"
-	"github.com/zhiyue/gpufleet/internal/fleet"
-	"github.com/zhiyue/gpufleet/internal/server"
-	"github.com/zhiyue/gpufleet/internal/tailscale"
+	"github.com/tengen-lab/gpufleet/internal/auth"
+	"github.com/tengen-lab/gpufleet/internal/autodl"
+	"github.com/tengen-lab/gpufleet/internal/colab"
+	"github.com/tengen-lab/gpufleet/internal/config"
+	"github.com/tengen-lab/gpufleet/internal/fleet"
+	"github.com/tengen-lab/gpufleet/internal/server"
+	"github.com/tengen-lab/gpufleet/internal/tailscale"
 )
 
 func main() {
@@ -98,6 +100,7 @@ func cmdServe(ctx context.Context, args []string) error {
 	addr := fs.String("addr", "", "HTTP listen address (default 127.0.0.1:8090)")
 	webDir := fs.String("web-dir", "", "Optional built SPA directory (default web/dist)")
 	demo := fs.Bool("demo", false, "Serve realistic interactive demo state without cloud credentials")
+	requireAuth := fs.Bool("require-auth", false, "Enforce Resend email OTP authentication even in --demo mode")
 	reconcileEvery := fs.Duration("reconcile-interval", 60*time.Second, "Background reconciliation interval (0 to disable)")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -108,6 +111,13 @@ func cmdServe(ctx context.Context, args []string) error {
 	}
 	if *addr != "" {
 		cfg.ListenAddr = *addr
+		if strings.TrimSpace(os.Getenv("GPUFLEET_PUBLIC_URL")) == "" && cfg.Auth.PublicURL == "http://127.0.0.1:8090" {
+			if strings.HasPrefix(*addr, ":") {
+				cfg.Auth.PublicURL = "http://127.0.0.1" + *addr
+			} else {
+				cfg.Auth.PublicURL = "http://" + *addr
+			}
+		}
 	}
 	if *webDir != "" {
 		cfg.WebDir = *webDir
@@ -116,6 +126,28 @@ func cmdServe(ctx context.Context, args []string) error {
 	svc, err := buildService(cfg, *demo)
 	if err != nil {
 		return err
+	}
+
+	authSecret, _ := config.ResolveSecret(cfg.Auth.Secret, cfg.Auth.SecretRef, nil)
+	resendKey, _ := config.ResolveSecret(cfg.Auth.ResendAPIKey, cfg.Auth.ResendAPIKeyRef, nil)
+	var authStatePath string
+	if strings.TrimSpace(cfg.StateFile) != "" {
+		authStatePath = filepath.Join(filepath.Dir(cfg.StateFile), "auth.state.json")
+	}
+	authEnabled := cfg.Auth.Enabled || *requireAuth
+	mailer := auth.NewResendMailer(resendKey, cfg.Auth.ResendFromEmail)
+	authMgr, err := auth.NewManager(auth.ManagerConfig{
+		Enabled:       authEnabled,
+		DemoMode:      *demo,
+		StatePath:     authStatePath,
+		Secret:        authSecret,
+		PublicURL:     cfg.Auth.PublicURL,
+		AllowedEmails: cfg.Auth.AllowedEmails,
+		SessionTTL:    time.Duration(max(1, cfg.Auth.SessionTTLHours)) * time.Hour,
+		Mailer:        mailer,
+	})
+	if err != nil {
+		return fmt.Errorf("init auth manager: %w", err)
 	}
 
 	if *reconcileEvery > 0 && !*demo {
@@ -135,13 +167,13 @@ func cmdServe(ctx context.Context, args []string) error {
 
 	httpSrv := &http.Server{
 		Addr:              cfg.ListenAddr,
-		Handler:           server.New(svc, cfg.WebDir, cfg.Tailscale.DefaultTags).Handler(),
+		Handler:           server.NewWithAuth(svc, cfg.WebDir, cfg.Tailscale.DefaultTags, authMgr).Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
 	errCh := make(chan error, 1)
 	go func() {
-		fmt.Printf("gpufleet control plane listening on http://%s (demo=%v)\n", cfg.ListenAddr, *demo)
+		fmt.Printf("gpufleet control plane listening on http://%s (demo=%v auth=%v resend=%v)\n", cfg.ListenAddr, *demo, authEnabled, mailer.Configured())
 		if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- err
 		}

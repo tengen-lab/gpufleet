@@ -5,23 +5,46 @@ import (
 	"testing"
 	"time"
 
-	"github.com/zhiyue/gpufleet/internal/autodl"
-	"github.com/zhiyue/gpufleet/internal/colab"
-	"github.com/zhiyue/gpufleet/internal/config"
-	"github.com/zhiyue/gpufleet/internal/tailscale"
+	"github.com/tengen-lab/gpufleet/internal/autodl"
+	"github.com/tengen-lab/gpufleet/internal/colab"
+	"github.com/tengen-lab/gpufleet/internal/config"
+	"github.com/tengen-lab/gpufleet/internal/tailscale"
 )
 
 type stubColab struct {
-	usage colab.UsageInfo
-	sessions []colab.SessionInfo
+	usage     colab.UsageInfo
+	sessions  []colab.SessionInfo
+	orphan    *colab.SessionInfo
 	createErr error
-	stopped []string
+	onCreate  func() (colab.SessionInfo, error)
+	stopped   []string
+	adoptedN  int
 }
 
 func (s *stubColab) Usage(context.Context) (colab.UsageInfo, error) { return s.usage, nil }
 func (s *stubColab) Sessions(context.Context) ([]colab.SessionInfo, error) { return s.sessions, nil }
 func (s *stubColab) CreateSession(context.Context, colab.CreateSessionRequest) (colab.SessionInfo, error) {
+	if s.onCreate != nil {
+		return s.onCreate()
+	}
 	return colab.SessionInfo{}, s.createErr
+}
+func (s *stubColab) AdoptOrphanSession(_ context.Context, sessionName string, allowedGPUs []string) (*colab.SessionInfo, error) {
+	if s.orphan == nil {
+		return nil, nil
+	}
+	for _, g := range allowedGPUs {
+		if g == s.orphan.Hardware {
+			s.adoptedN++
+			cp := *s.orphan
+			cp.Name = sessionName
+			cp.Orphan = false
+			s.orphan = nil
+			s.sessions = append(s.sessions, cp)
+			return &cp, nil
+		}
+	}
+	return nil, nil
 }
 func (s *stubColab) ListDir(context.Context, string, string) (string, error) { return "content/", nil }
 func (s *stubColab) ExecCode(context.Context, string, string, int) (string, error) { return "KEEPALIVE_OK", nil }
@@ -140,5 +163,114 @@ func TestWaterfallFallbackAndSafeReleaseCleansTailscale(t *testing.T) {
 	}
 	if !act.OK || a.releasedID != "pro-new-1" || ts.deletedID != "ts-dev-1" {
 		t.Fatalf("expected AutoDL safe release + Tailscale device deletion, act=%+v released=%q deleted=%q", act, a.releasedID, ts.deletedID)
+	}
+}
+
+func TestPriorityQuotaReservationAndOrphanAdoption(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.StateFile = ""
+	cfg.Colab.MaxActiveSessions = 3
+	// Place lower-priority actor BEFORE high-priority learner to ensure Priority sorting & quota reservation work!
+	cfg.Slots = []config.SlotConfig{
+		{
+			ID:          "slot-actor",
+			Role:        "actor",
+			Priority:    20,
+			TargetCount: 1,
+			Candidates: []config.CandidateConfig{
+				{Provider: "colab", GPU: "L4"},
+				{Provider: "autodl", GPU: "v-48g", Region: "westDC2", MaxPriceYuan: 2.9},
+			},
+		},
+		{
+			ID:                "slot-learner",
+			Role:              "learner",
+			Priority:          100,
+			ReserveColabQuota: true,
+			TargetCount:       1,
+			Candidates: []config.CandidateConfig{
+				{Provider: "colab", GPU: "G4"},
+				{Provider: "colab", GPU: "A100", HighMem: true},
+			},
+		},
+	}
+
+	c := &stubColab{
+		usage:     colab.UsageInfo{BalanceCU: 1800, ActiveAssignments: 2},
+		createErr: colab.ErrPoolUnavailable,
+		orphan:    &colab.SessionInfo{Endpoint: "ep-g4-orphan", Hardware: "G4", MachineShape: "Standard", Orphan: true},
+	}
+	a := &stubAutoDL{
+		bal:   autodl.WalletBalance{Assets: 200000},
+		stock: []autodl.GPUStockItem{{Region: "westDC2", GPUModel: "RTX 4090", SpecUUIDHint: "v-48g", IdleGPUs: 5, TotalGPUs: 64}},
+	}
+	svc := NewService(ServiceDeps{Config: cfg, Colab: c, AutoDL: a})
+	res := svc.Reconcile(context.Background())
+
+	if c.adoptedN != 1 {
+		t.Fatalf("expected high-priority learner to adopt orphan G4 cleanly, actions=%v", res.Actions)
+	}
+	// After learner was satisfied by adopting orphan (now 2 active + 1 still counted from existing?), wait:
+	// In this scenario ActiveAssignments=2 included the orphan, so once learner satisfied (reservedUnsatisfied=0),
+	// or if learner had NOT adopted orphan (active=2, reservedUnsatisfied=1 => allowed=2 for actor), actor falls back to AutoDL!
+	slots := svc.Slots()
+	if slots[0].ID != "slot-learner" || slots[0].State != "satisfied" {
+		t.Fatalf("expected slot-learner sorted first and satisfied, got %+v", slots)
+	}
+
+	// Now test strict reservation when learner is unsatisfied and active=2/3: actor must skip Colab & use AutoDL!
+	cfg2 := cfg
+	c2 := &stubColab{
+		usage:     colab.UsageInfo{BalanceCU: 1800, ActiveAssignments: 2},
+		createErr: colab.ErrPoolUnavailable,
+	}
+	a2 := &stubAutoDL{
+		bal:   autodl.WalletBalance{Assets: 200000},
+		stock: []autodl.GPUStockItem{{Region: "westDC2", GPUModel: "RTX 4090", SpecUUIDHint: "v-48g", IdleGPUs: 5, TotalGPUs: 64}},
+	}
+	svc2 := NewService(ServiceDeps{Config: cfg2, Colab: c2, AutoDL: a2})
+	res2 := svc2.Reconcile(context.Background())
+	if len(res2.Actions) != 1 || res2.Actions[0] != "provisioned:autodl:pro-new-1" {
+		t.Fatalf("expected slot-actor to fall back to AutoDL due to reserved Colab quota, actions=%v", res2.Actions)
+	}
+}
+
+func TestPost503ReconcileAdoptsGhostAllocation(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.StateFile = ""
+	cfg.Colab.Post503ReconcileSec = 18
+	cfg.Slots = []config.SlotConfig{{
+		ID:          "slot-learner",
+		Role:        "learner",
+		Priority:    100,
+		TargetCount: 1,
+		Candidates:  []config.CandidateConfig{{Provider: "colab", GPU: "G4"}},
+	}}
+
+	now := time.Unix(1700000000, 0)
+	var waited []time.Duration
+	c := &stubColab{usage: colab.UsageInfo{BalanceCU: 1800}}
+	c.onCreate = func() (colab.SessionInfo, error) {
+		now = now.Add(31 * time.Second)
+		// Ghost allocation appears server-side right around the 503 timeout.
+		c.orphan = &colab.SessionInfo{Endpoint: "ep-g4-ghost", Hardware: "G4", MachineShape: "Standard", Orphan: true}
+		return colab.SessionInfo{}, colab.ErrPoolUnavailable
+	}
+
+	svc := NewService(ServiceDeps{
+		Config:  cfg,
+		Colab:   c,
+		NowFunc: func() time.Time { return now },
+		Post503Wait: func(_ context.Context, d time.Duration) error {
+			waited = append(waited, d)
+			return nil
+		},
+	})
+	res := svc.Reconcile(context.Background())
+	if len(waited) != 1 || waited[0] != 18*time.Second {
+		t.Fatalf("expected 18s post-503 reconcile sleep, got %v", waited)
+	}
+	if c.adoptedN != 1 || len(res.Actions) != 1 || res.Actions[0] != "adopted_post_503:colab:slot-learner-colab" {
+		t.Fatalf("expected post-503 ghost adoption, adopted=%d actions=%v", c.adoptedN, res.Actions)
 	}
 }

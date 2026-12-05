@@ -20,6 +20,7 @@ type KeepaliveState struct {
 	State               string    `json:"state"` // INIT | OK | DEGRADED | LOST
 	LastLSAt            time.Time `json:"last_ls_at,omitempty"`
 	LastExecAt          time.Time `json:"last_exec_at,omitempty"`
+	LastAttemptAt       time.Time `json:"last_attempt_at,omitempty"`
 	LSOKCount           int       `json:"ls_ok_count"`
 	ExecOKCount         int       `json:"exec_ok_count"`
 	ConsecutiveFailures int       `json:"consecutive_failures"`
@@ -27,12 +28,13 @@ type KeepaliveState struct {
 	LastError           string    `json:"last_error,omitempty"`
 }
 
-// KeepaliveConfig controls heartbeat intervals and loss confirmation thresholds.
+// KeepaliveConfig controls heartbeat intervals, degraded retry cadence, and loss confirmation thresholds.
 type KeepaliveConfig struct {
-	LSPath            string
-	LSInterval        time.Duration
-	ExecInterval      time.Duration
-	LostConfirmations int
+	LSPath                string
+	LSInterval            time.Duration
+	ExecInterval          time.Duration
+	DegradedRetryInterval time.Duration
+	LostConfirmations     int
 }
 
 // KeepaliveSupervisor manages safe dual-channel (`ls` + `exec`) keepalives for Colab sessions.
@@ -54,6 +56,9 @@ func NewKeepaliveSupervisor(cli SafeKeepaliveCLI, cfg KeepaliveConfig) *Keepaliv
 	}
 	if cfg.ExecInterval <= 0 {
 		cfg.ExecInterval = 15 * time.Minute
+	}
+	if cfg.DegradedRetryInterval <= 0 {
+		cfg.DegradedRetryInterval = 30 * time.Second
 	}
 	if cfg.LostConfirmations <= 0 {
 		cfg.LostConfirmations = 2
@@ -93,6 +98,7 @@ func (k *KeepaliveSupervisor) Forget(session string) {
 }
 
 // Tick evaluates due probes (`ls` and/or `exec`) for one session and confirms any apparent disappearance against `colab sessions`.
+// In DEGRADED state, probes automatically accelerate to DegradedRetryInterval (30s default) so transient proxy hiccups recover quickly.
 func (k *KeepaliveSupervisor) Tick(ctx context.Context, session string, forceExec bool) KeepaliveState {
 	now := k.nowFn()
 	k.mu.Lock()
@@ -100,8 +106,28 @@ func (k *KeepaliveSupervisor) Tick(ctx context.Context, session string, forceExe
 	if !ok {
 		st = KeepaliveState{Session: session, State: "INIT"}
 	}
-	dueLS := st.LastLSAt.IsZero() || now.Sub(st.LastLSAt) >= k.cfg.LSInterval
-	dueExec := forceExec || st.LastExecAt.IsZero() || now.Sub(st.LastExecAt) >= k.cfg.ExecInterval
+	var dueLS, dueExec bool
+	if forceExec {
+		dueLS = true
+		dueExec = true
+	} else {
+		switch st.State {
+		case "LOST":
+			if !st.LastAttemptAt.IsZero() && now.Sub(st.LastAttemptAt) < 5*time.Minute {
+				k.mu.Unlock()
+				return st
+			}
+			dueLS = true
+			dueExec = true
+		case "DEGRADED":
+			due := st.LastAttemptAt.IsZero() || now.Sub(st.LastAttemptAt) >= k.cfg.DegradedRetryInterval
+			dueLS = due
+			dueExec = due
+		default:
+			dueLS = st.LastLSAt.IsZero() || now.Sub(st.LastLSAt) >= k.cfg.LSInterval
+			dueExec = st.LastExecAt.IsZero() || now.Sub(st.LastExecAt) >= k.cfg.ExecInterval
+		}
+	}
 	k.mu.Unlock()
 
 	if !dueLS && !dueExec {
@@ -130,6 +156,8 @@ func (k *KeepaliveSupervisor) Tick(ctx context.Context, session string, forceExe
 			st.ExecOKCount++
 		}
 	}
+
+	st.LastAttemptAt = now
 
 	if !failed {
 		st.State = "OK"
