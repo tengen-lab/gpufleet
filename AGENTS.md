@@ -5,13 +5,14 @@
 ## 1. 模块分工边界
 
 - **Go 控制面与 CLI**（归后端改动范围）：
-  - `cmd/gpufleet/` — CLI 入口与常驻控制面服务（`serve`, `status`, `colab`, `autodl`, `tailscale`, `reconcile`）
+  - `cmd/gpufleet/` — CLI 入口与常驻控制面服务（`serve [--require-auth]`, `status`, `colab`, `autodl`, `tailscale`, `reconcile`）
   - `internal/config/` — 平台配置、环境变量与 1Password `op://` 引用解析（密钥仅驻留内存，禁止打印或落盘）
-  - `internal/colab/` — Google Colab 官方 `colab` CLI 封装、窗口调度、防风控熔断器与双通道保活器
+  - `internal/auth/` — Resend 邮箱 OTP 验证码与 Magic Link 登录、30 天滑动 HttpOnly Session 自动续期与原位过期重登识别
+  - `internal/colab/` — Google Colab 官方 `colab` CLI 封装（含孤儿接管 `AdoptOrphanSession`、Web OAuth 2 步重授权）、窗口调度与同窗 503 短路、防风控熔断器及双通道保活器（30s 降级快试）
   - `internal/autodl/` — AutoDL 官方开发者 OpenAPI 客户端（账户余额、多区库存雷达、容器实例 Pro 生命周期、弹性部署 ESD）
   - `internal/tailscale/` — Tailscale 官方 OAuth v2 API 客户端与容器友好型 `userspace-networking` 引导脚本生成器
-  - `internal/fleet/` — 统一节点状态模型、故障降级 Waterfall 协调器与 SSE 事件总线
-  - `internal/server/` — REST JSON + SSE HTTP 服务与静态 SPA 托管
+  - `internal/fleet/` — 统一节点状态模型、优先级配额预留与故障降级 Waterfall 协调器、SSE 事件总线
+  - `internal/server/` — REST JSON + SSE HTTP 服务、认证中间件、云端凭据重连接口与静态 SPA 托管
 - **Web 控制台**（归前端改动范围）：
   - `web/` — Vite + React + TypeScript 控制台
   - `docs/frontend-design-research.md` — 前端视觉与交互调研文档
