@@ -71,9 +71,20 @@ Commands:
   reconcile   Run one or continuous waterfall slot reconciliation pass
   token       Manage persistent agent API keys (create | list | revoke)
   api         Remote Agent HTTP CLI against a running server (guide | overview | nodes | provision | release ...)
-  colab       Official colab CLI wrapper commands: usage | sessions | keepalive
+  colab       Official colab CLI + MCP wrapper commands: usage | sessions | specs | keepalive
   autodl      AutoDL OpenAPI commands: balance | stock | instances | inspect | create | power-on | power-off | safe-release
   tailscale   Tailscale OAuth v2 commands: devices | mint-key | render-bootstrap`)
+}
+
+func newColabClient(cfg config.ColabConfig) *colab.CLIClient {
+	opts := []colab.CLIOption{
+		colab.WithMinProbeGap(time.Duration(cfg.MinProbeGapSec) * time.Second),
+		colab.WithProvisionMode(cfg.ProvisionMode),
+	}
+	if strings.TrimSpace(cfg.MCPQuotaProject) != "" {
+		opts = append(opts, colab.WithMCPQuotaProject(cfg.MCPQuotaProject, cfg.MCPEndpoint))
+	}
+	return colab.NewCLIClient(cfg.Bin, cfg.Auth, cfg.SessionsConfig, opts...)
 }
 
 func buildService(cfg config.Config, demo bool) (*fleet.Service, error) {
@@ -89,7 +100,7 @@ func buildService(cfg config.Config, demo bool) (*fleet.Service, error) {
 	csec, _ := config.ResolveSecret(cfg.Tailscale.OAuthSecret, cfg.Tailscale.OAuthSecretRef, nil)
 	tsClient = tailscale.NewClient(cfg.Tailscale.Tailnet, cid, csec, tailscale.WithBaseURL(cfg.Tailscale.BaseURL))
 
-	colabCLI := colab.NewCLIClient(cfg.Colab.Bin, cfg.Colab.Auth, cfg.Colab.SessionsConfig, colab.WithMinProbeGap(time.Duration(cfg.Colab.MinProbeGapSec)*time.Second))
+	colabCLI := newColabClient(cfg.Colab)
 
 	return fleet.NewService(fleet.ServiceDeps{
 		Config:    cfg,
@@ -247,11 +258,12 @@ func cmdReconcile(ctx context.Context, args []string) error {
 
 func cmdColab(ctx context.Context, args []string) error {
 	if len(args) == 0 {
-		return fmt.Errorf("usage: gpufleet colab <usage|sessions|keepalive>")
+		return fmt.Errorf("usage: gpufleet colab <usage|sessions|specs|keepalive>")
 	}
 	fs := flag.NewFlagSet("colab", flag.ContinueOnError)
 	cfgPath := fs.String("config", "", "Path to gpufleet JSON config")
 	colabCfg := fs.String("sessions-config", "", "Path to colab sessions.json")
+	mcpProject := fs.String("mcp-project", "", "Optional GCP quota project ID for official Colab MCP")
 	session := fs.String("session", "", "Session name (for keepalive)")
 	if err := fs.Parse(args[1:]); err != nil {
 		return err
@@ -263,7 +275,10 @@ func cmdColab(ctx context.Context, args []string) error {
 	if *colabCfg != "" {
 		cfg.Colab.SessionsConfig = *colabCfg
 	}
-	cli := colab.NewCLIClient(cfg.Colab.Bin, cfg.Colab.Auth, cfg.Colab.SessionsConfig)
+	if *mcpProject != "" {
+		cfg.Colab.MCPQuotaProject = *mcpProject
+	}
+	cli := newColabClient(cfg.Colab)
 
 	switch args[0] {
 	case "usage":
@@ -278,6 +293,12 @@ func cmdColab(ctx context.Context, args []string) error {
 			return err
 		}
 		return dumpJSON(s)
+	case "specs":
+		sp, err := cli.ListRuntimeSpecs(ctx)
+		if err != nil {
+			return err
+		}
+		return dumpJSON(sp)
 	case "keepalive":
 		if *session == "" {
 			return fmt.Errorf("--session is required for colab keepalive")

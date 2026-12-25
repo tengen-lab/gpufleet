@@ -4,7 +4,7 @@
 
 ## 核心能力
 
-- **Google Colab 官方 CLI 实战调度与保活**：严格通过官方原生 `colab` CLI 子进程操作；内建按槽位优先级排序与并发配额预留（防止低优槽位挤占高优主训配额）、孤儿（`[?]`）算力自动收编、15 分钟窗口栅格 + 同窗 503 短路 + 超时 503 后 18s 幽灵分配检查、`403/412/429` 硬熔断、以及 30s 降级快试双通道保活器。
+- **Google Colab 官方 MCP 开卡 + CLI 双通道保活**：支持通过 Google 官方远程托管 MCP（`https://colaboratory.googleapis.com/mcp`，设置 `COLAB_MCP_PROJECT` 即自动启用，复用现有 `colab` CLI 的 Google OAuth 登录态与 UUIDv4 `requestId` 幂等续等）高效开卡，开出后自动收编交由官方 `colab` CLI 接管后续 `ls`/`exec` 双通道保活、Tailscale 注入与释放；也可通过 `COLAB_PROVISION_MODE=cli|mcp|mcp_then_cli` 灵活切换。内建按槽位优先级排序与并发配额预留、孤儿（`[?]`）算力自动收编、15 分钟窗口栅格 + 同窗 503 短路 + 超时 503 后 18s 幽灵分配检查、`403/412/429/RESOURCE_EXHAUSTED` 硬熔断、以及 30s 降级快试双通道保活器。
 - **平台 Resend 邮箱登录 + Agent API Key 双模鉴权**：
   - 浏览器端：Resend HTTP API 发送 6 位数字验证码与一键 Magic Link，支持 30 天 HttpOnly Cookie 滑动自动续期及过期原位弹窗。
   - Agent / 自动化端：支持通过 `gpufleet token create`、Web 面板或环境变量 `GPUFLEET_API_KEY` / `GPUFLEET_API_KEYS` 签发带 `full`（读写）或 `read`（只读）作用域的 `Bearer` / `X-API-Key` 令牌；内置 `GET /api/v1/openapi.json`、`GET /api/v1/agent-guide?format=markdown` 接口自发现，以及 `gpufleet api` 远程 CLI 客户端。
@@ -72,4 +72,5 @@ docker run --rm -p 127.0.0.1:8090:8090 ghcr.io/tengen-lab/gpufleet:latest serve 
 ### 容器化运维关键点
 
 1. **无头 Linux Keyring 持久化**：容器内预装官方 `google-colab-cli==0.8.1` 与 `keyrings.alt==5.0.2`（`PYTHON_KEYRING_BACKEND=keyrings.alt.file.PlaintextKeyring`，数据置于 `/data/xdg`，宿主挂载 `./data:/data`）。首次使用或 OAuth 过期时，直接打开 Web 控制台 **凭据与登录** 抽屉完成 2 步 Google 授权后，凭据会安全落盘到持久化卷，重启不丢失。
-2. **网络出口与风控建议**：若将容器部署在家宽 NAS / PVE，可直接出网；若部署在机房云主机，建议在 `docker-compose.yml` 取消 `HTTPS_PROXY` 注释将 Colab CLI 流量经住宅代理出口路由，`NO_PROXY` 绕行 `api.autodl.com` 与 `api.resend.com`。
+2. **官方 Colab MCP 推荐配置**：在个人 GCP 项目启用 `colaboratory.googleapis.com` 并为登录账号授予 `roles/mcp.toolUser` 后，只需在 `.env` / Compose 中设置 `COLAB_MCP_PROJECT=<你的GCP项目ID>`（默认 `COLAB_PROVISION_MODE=auto` 即优先走 MCP 开卡 + CLI 接管，可用 `gpufleet colab specs` 检验连通性与可用 GPU 规格）。
+3. **网络出口与风控建议**：若将容器部署在家宽 NAS / PVE，可直接出网；若部署在机房云主机，建议在 `docker-compose.yml` 取消 `HTTPS_PROXY` 注释将 Colab CLI / MCP 流量经住宅代理出口路由，`NO_PROXY` 绕行 `api.autodl.com` 与 `api.resend.com`。

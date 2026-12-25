@@ -306,8 +306,12 @@ func (s *Service) Overview(ctx context.Context) Overview {
 		if !nextWin.IsZero() {
 			nextWinStr = utcISO(nextWin)
 		}
+		colabChannel := "colab-cli"
+		if ch, ok := s.colabCLI.(interface{ ChannelName() string }); ok && ch.ChannelName() != "" {
+			colabChannel = ch.ChannelName()
+		}
 		ov.Colab = ColabOverview{
-			Channel:               "colab-cli",
+			Channel:               colabChannel,
 			Configured:            s.colabCLI != nil,
 			AuthStatus:            authState,
 			AuthMessage:           authMsg,
@@ -1119,9 +1123,11 @@ func (s *Service) Provision(ctx context.Context, req ProvisionRequest) (Provisio
 				s.handleColabAuthExpired(err)
 			case errors.Is(err, colab.ErrCircuitBreaker):
 				s.window.TripBreaker(err.Error())
-				s.events.Publish("circuit_breaker", "colab", "", req.AssignToSlotID, "error", "Colab CLI tripped anti-risk circuit breaker", err.Error())
+				s.events.Publish("circuit_breaker", "colab", "", req.AssignToSlotID, "error", "Colab tripped anti-risk circuit breaker", err.Error())
+			case errors.Is(err, colab.ErrMCPConfig):
+				s.events.Publish("probe_config_error", "colab", "", req.AssignToSlotID, "error", "Colab MCP quota project or IAM misconfigured", err.Error())
 			default:
-				s.events.Publish("probe_unavailable", "colab", "", req.AssignToSlotID, "warn", "Colab CLI returned pool unavailable", err.Error())
+				s.events.Publish("probe_unavailable", "colab", "", req.AssignToSlotID, "warn", "Colab returned pool unavailable", err.Error())
 			}
 			return ProvisionResponse{}, err
 		}

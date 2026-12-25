@@ -74,11 +74,14 @@ type ResolvedAPIKey struct {
 	Scope string
 }
 
-// ColabConfig configures official `colab` CLI execution and anti-risk-control pacing.
+// ColabConfig configures official `colab` CLI execution, optional Colab MCP provisioning, and anti-risk-control pacing.
 type ColabConfig struct {
 	Bin                   string  `json:"bin"`
 	Auth                  string  `json:"auth"`
 	SessionsConfig        string  `json:"sessions_config"`
+	ProvisionMode         string  `json:"provision_mode,omitempty"`    // auto | cli | mcp | mcp_then_cli
+	MCPQuotaProject       string  `json:"mcp_quota_project,omitempty"` // GCP project ID with colaboratory.googleapis.com enabled
+	MCPEndpoint           string  `json:"mcp_endpoint,omitempty"`      // default https://colaboratory.googleapis.com/mcp
 	MinBalanceCU          float64 `json:"min_balance_cu"`
 	MaxActiveSessions     int     `json:"max_active_sessions"`
 	PacingGridSec         int     `json:"pacing_grid_sec"`
@@ -158,6 +161,8 @@ func DefaultConfig() Config {
 		Colab: ColabConfig{
 			Bin:                   "colab",
 			Auth:                  "oauth2",
+			ProvisionMode:         "auto",
+			MCPEndpoint:           "https://colaboratory.googleapis.com/mcp",
 			MinBalanceCU:          80.0,
 			MaxActiveSessions:     3,
 			PacingGridSec:         900,
@@ -222,6 +227,15 @@ func (c *Config) ApplyEnv() {
 	}
 	if v := strings.TrimSpace(os.Getenv("COLAB_AUTH")); v != "" {
 		c.Colab.Auth = v
+	}
+	if v := strings.TrimSpace(os.Getenv("COLAB_PROVISION_MODE")); v != "" {
+		c.Colab.ProvisionMode = v
+	}
+	if v := strings.TrimSpace(os.Getenv("COLAB_MCP_PROJECT")); v != "" {
+		c.Colab.MCPQuotaProject = v
+	}
+	if v := strings.TrimSpace(os.Getenv("COLAB_MCP_ENDPOINT")); v != "" {
+		c.Colab.MCPEndpoint = v
 	}
 	if v := strings.TrimSpace(os.Getenv("AUTODL_BASE_URL")); v != "" {
 		c.AutoDL.BaseURL = v

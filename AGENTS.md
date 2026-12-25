@@ -8,7 +8,7 @@
   - `cmd/gpufleet/` — CLI 入口与常驻控制面服务（`serve [--require-auth]`, `status`, `reconcile`, `token <create|list|revoke>`, `api <guide|overview|nodes|stock|slots|provision|action|release|...>`, `colab`, `autodl`, `tailscale`）
   - `internal/config/` — 平台配置、环境变量（含 `GPUFLEET_API_KEY` / `GPUFLEET_API_KEYS`）与 1Password `op://` 引用解析（密钥仅驻留内存，禁止打印或落盘）
   - `internal/auth/` — Resend 邮箱 OTP 验证码与 Magic Link 登录、30 天滑动 HttpOnly Session、以及持久/环境变量 Agent API Keys（`gpf_`、`full`/`read` 作用域、SHA-256 存储）
-  - `internal/colab/` — Google Colab 官方 `colab` CLI 封装（含孤儿接管 `AdoptOrphanSession`、Web OAuth 2 步重授权）、窗口调度与同窗 503 短路、防风控熔断器及双通道保活器（30s 降级快试）
+  - `internal/colab/` — Google Colab 官方 `colab` CLI 封装与官方远程 MCP（`colaboratory.googleapis.com/mcp`）开卡客户端（复用 OAuth 凭据、`requestId` 幂等续等、孤儿接管 `AdoptOrphanSession`、Web OAuth 2 步重授权）、窗口调度与同窗 503 短路、防风控熔断器及双通道保活器（30s 降级快试）
   - `internal/autodl/` — AutoDL 官方开发者 OpenAPI 客户端（账户余额、多区库存雷达、容器实例 Pro 生命周期、弹性部署 ESD）
   - `internal/tailscale/` — Tailscale 官方 OAuth v2 API 客户端与容器友好型 `userspace-networking` 引导脚本生成器
   - `internal/fleet/` — 统一节点状态模型、优先级配额预留与故障降级 Waterfall 协调器、SSE 事件总线
@@ -22,10 +22,10 @@
 
 ## 2. 必须遵守的平台安全与风控规则
 
-1. **Colab 严格只走官方 `colab` CLI 子进程**：
-   - 严禁用 Go HTTP 客户端直接请求未公开的 `colab.research.google.com/tun/m/*` 接口。
+1. **Colab 严格只走官方通道（官方 `colab` CLI 子进程 + 可选官方远程 MCP `colaboratory.googleapis.com/mcp`）**：
+   - 严禁用 Go HTTP 客户端直接请求未公开的 `colab.research.google.com/tun/m/*` 接口；官方公开托管的 `https://colaboratory.googleapis.com/mcp` 仅用于只读规格查询（`list_runtime_specs`）与带 UUIDv4 `requestId` 幂等的开卡（`create_runtime`），开出后立即由官方 `colab` CLI 接管会话与双通道保活。
    - 全局参数（`--auth`、`--config`）必须放在子命令之前；启动分配时必须注入 `COLAB_CLI_ASSIGN_RETRIES=0`。
-   - 保持低频窗口节流（15 分钟栅格 + 候选项间隔 `>= 12s`），遇到 `401 / 403 / 412 / 429 / abusive / blocked` 立即触发硬熔断，停止重试。
+   - 保持低频窗口节流（15 分钟栅格 + 候选项间隔 `>= 12s`），遇到 `401 / 403 / 412 / 429 / RESOURCE_EXHAUSTED / abusive / blocked` 立即触发硬熔断，停止重试。
    - **保活模块严禁拥有释放权限**：`KeepaliveSupervisor` 只能调用通过白名单限制的 `SafeKeepaliveCLI` 接口（仅限 `sessions`、`ls`、`exec`），结构上无法调用 `stop`。
 2. **AutoDL OpenAPI 已知强制约定**：
    - `GET /api/v1/dev/instance/pro/snapshot` 与 `GET /api/v1/dev/instance/pro/status` 必须使用 URL Query String（`?instance_uuid=...`），不可把参数塞进 JSON Body。

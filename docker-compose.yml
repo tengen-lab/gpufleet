@@ -19,6 +19,9 @@ services:
       TAILSCALE_OAUTH_CLIENT_ID: ${TAILSCALE_OAUTH_CLIENT_ID:-}
       TAILSCALE_OAUTH_CLIENT_SECRET: ${TAILSCALE_OAUTH_CLIENT_SECRET:-}
       TAILSCALE_TAILNET: ${TAILSCALE_TAILNET:--}
+      # 官方远程 Colab MCP 开卡（需在对应 GCP 项目启用 colaboratory.googleapis.com 并授予 roles/mcp.toolUser）：
+      COLAB_MCP_PROJECT: ${COLAB_MCP_PROJECT:-}
+      COLAB_PROVISION_MODE: ${COLAB_PROVISION_MODE:-auto}
       # 如果部署在机房云主机上，建议通过家庭/稳定出口代理访问 Colab，降低机房 IP 风控概率：
       # HTTP_PROXY: http://host.docker.internal:7890
       # HTTPS_PROXY: http://host.docker.internal:7890

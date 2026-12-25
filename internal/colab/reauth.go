@@ -394,6 +394,10 @@ func (m *ReauthManager) Complete(ctx context.Context, code string) (UsageInfo, e
 	}
 	m.mu.Unlock()
 
+	if inv, ok := m.cli.(interface{ InvalidateMCPToken() }); ok {
+		inv.InvalidateMCPToken()
+	}
+
 	usage, err := m.cli.Usage(ctx)
 	if err != nil {
 		m.SyncFromError(err)

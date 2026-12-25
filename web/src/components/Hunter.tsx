@@ -9,7 +9,7 @@ const LS_SEC = 180;
 const EXEC_SEC = 900;
 // 契约未定义事件 kind 词表：kind 前缀和消息内容任一命中即算探测相关
 const PROBE_KINDS = /^(probe|circuit|breaker|orphan|window|assign)/;
-const PROBE_MSG = /colab new|\[\?\]|circuit breaker|window #/i;
+const PROBE_MSG = /colab new|colab mcp|create_runtime|\[\?\]|circuit breaker|window #/i;
 
 export function HunterPanel({ ov, nodes, events, stock, providers, onReauth }: { ov?: Overview; nodes: FleetNode[]; events: FleetEvent[]; stock?: StockResponse; providers?: ProvidersAuth; onReauth: () => void }) {
   const now = useNow(250);
@@ -35,7 +35,7 @@ export function HunterPanel({ ov, nodes, events, stock, providers, onReauth }: {
 
   return (
     <section className="panel" aria-labelledby="sec-hunter">
-      <SectionHead no="02" code="COLAB HUNTER" title="窗口猎手 · 保活" meta={<code>colab-cli</code>} />
+      <SectionHead no="02" code="COLAB HUNTER" title="窗口猎手 · 保活" meta={<code>{c?.channel ?? "colab-cli"}</code>} />
       {authBad && (
         <div className="alert-bar" role="alert">
           <Led tone="warn" breathe />

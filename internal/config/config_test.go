@@ -33,6 +33,8 @@ func TestLoadConfigAndEnvOverride(t *testing.T) {
 	}
 	t.Setenv("AUTODL_TOKEN", "env-tok-abc")
 	t.Setenv("COLAB_BIN", "/usr/local/bin/colab")
+	t.Setenv("COLAB_MCP_PROJECT", "zhiyue-gpufleet-colab-test")
+	t.Setenv("COLAB_PROVISION_MODE", "mcp_then_cli")
 
 	cfg, err := Load(fp)
 	if err != nil {
@@ -49,6 +51,12 @@ func TestLoadConfigAndEnvOverride(t *testing.T) {
 	}
 	if cfg.Colab.Bin != "/usr/local/bin/colab" {
 		t.Fatalf("unexpected Colab.Bin: %q", cfg.Colab.Bin)
+	}
+	if cfg.Colab.MCPQuotaProject != "zhiyue-gpufleet-colab-test" {
+		t.Fatalf("unexpected Colab.MCPQuotaProject: %q", cfg.Colab.MCPQuotaProject)
+	}
+	if cfg.Colab.ProvisionMode != "mcp_then_cli" {
+		t.Fatalf("unexpected Colab.ProvisionMode: %q", cfg.Colab.ProvisionMode)
 	}
 }
 

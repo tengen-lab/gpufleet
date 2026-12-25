@@ -108,14 +108,19 @@ func StripUpdateBanner(raw string) string {
 	return strings.TrimSpace(strings.Join(kept, "\n"))
 }
 
-// CLIClient wraps ONLY the official `colab` CLI binary for zero-spoof personal operation.
+// CLIClient wraps ONLY the official `colab` CLI binary for zero-spoof personal operation,
+// optionally pairing Google's official remote Colab MCP (`colaboratory.googleapis.com/mcp`) for runtime provisioning.
 type CLIClient struct {
-	bin            string
-	auth           string
-	sessionsConfig string
-	minProbeGap    time.Duration
-	runner         CommandRunner
-	nowFn          func() time.Time
+	bin             string
+	auth            string
+	sessionsConfig  string
+	provisionMode   string
+	mcp             *MCPClient
+	minProbeGap     time.Duration
+	adoptRetryDelay time.Duration
+	runner          CommandRunner
+	nowFn           func() time.Time
+	sleepFn         func(context.Context, time.Duration) error
 
 	mu        sync.Mutex
 	lastProbe time.Time
@@ -133,7 +138,7 @@ func WithRunner(r CommandRunner) CLIOption {
 	}
 }
 
-// WithMinProbeGap sets minimum spacing between consecutive `colab new` calls.
+// WithMinProbeGap sets minimum spacing between consecutive `colab new` / MCP `create_runtime` calls.
 func WithMinProbeGap(d time.Duration) CLIOption {
 	return func(c *CLIClient) {
 		if d >= 0 {
@@ -151,18 +156,73 @@ func WithNowFunc(fn func() time.Time) CLIOption {
 	}
 }
 
+// WithSleepFunc overrides retry delays (primarily for tests).
+func WithSleepFunc(fn func(context.Context, time.Duration) error) CLIOption {
+	return func(c *CLIClient) {
+		if fn != nil {
+			c.sleepFn = fn
+		}
+	}
+}
+
+// WithAdoptRetryDelay sets the wait interval between post-MCP orphan adoption attempts.
+func WithAdoptRetryDelay(d time.Duration) CLIOption {
+	return func(c *CLIClient) {
+		if d >= 0 {
+			c.adoptRetryDelay = d
+		}
+	}
+}
+
+// WithProvisionMode configures how runtimes are provisioned: "auto" (default), "cli", "mcp", or "mcp_then_cli".
+func WithProvisionMode(mode string) CLIOption {
+	return func(c *CLIClient) {
+		if m := strings.ToLower(strings.TrimSpace(mode)); m != "" {
+			c.provisionMode = m
+		}
+	}
+}
+
+// WithMCPClient attaches an explicit official Colab MCP client for runtime provisioning.
+func WithMCPClient(m *MCPClient) CLIOption {
+	return func(c *CLIClient) {
+		c.mcp = m
+	}
+}
+
+// WithMCPQuotaProject enables Google's official remote Colab MCP client using this CLIClient's OAuth keyring credentials.
+func WithMCPQuotaProject(project, endpoint string) CLIOption {
+	return func(c *CLIClient) {
+		proj := strings.TrimSpace(project)
+		if proj == "" {
+			return
+		}
+		var opts []MCPOption
+		if strings.TrimSpace(endpoint) != "" {
+			opts = append(opts, WithMCPEndpoint(endpoint))
+		}
+		if c.nowFn != nil {
+			opts = append(opts, WithMCPNowFunc(c.nowFn))
+		}
+		c.mcp = NewMCPClient(proj, NewCLIAccessTokenProvider(c), opts...)
+	}
+}
+
 // NewCLIClient constructs an official `colab` CLI wrapper.
 func NewCLIClient(bin, auth, sessionsConfig string, opts ...CLIOption) *CLIClient {
 	if strings.TrimSpace(bin) == "" {
 		bin = "colab"
 	}
 	c := &CLIClient{
-		bin:            strings.TrimSpace(bin),
-		auth:           strings.TrimSpace(auth),
-		sessionsConfig: strings.TrimSpace(sessionsConfig),
-		minProbeGap:    12 * time.Second,
-		runner:         ExecCommandRunner{},
-		nowFn:          time.Now,
+		bin:             strings.TrimSpace(bin),
+		auth:            strings.TrimSpace(auth),
+		sessionsConfig:  strings.TrimSpace(sessionsConfig),
+		provisionMode:   ProvisionModeAuto,
+		minProbeGap:     12 * time.Second,
+		adoptRetryDelay: 1500 * time.Millisecond,
+		runner:          ExecCommandRunner{},
+		nowFn:           time.Now,
+		sleepFn:         sleepCtx,
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -170,6 +230,62 @@ func NewCLIClient(bin, auth, sessionsConfig string, opts ...CLIOption) *CLIClien
 		}
 	}
 	return c
+}
+
+// EffectiveProvisionMode resolves "auto" into the active provisioning mode ("mcp", "mcp_then_cli", or "cli").
+func (c *CLIClient) EffectiveProvisionMode() string {
+	mode := strings.ToLower(strings.TrimSpace(c.provisionMode))
+	switch mode {
+	case ProvisionModeCLI:
+		return ProvisionModeCLI
+	case ProvisionModeMCP:
+		return ProvisionModeMCP
+	case ProvisionModeMCPThenCLI:
+		return ProvisionModeMCPThenCLI
+	default:
+		if c.mcp != nil && c.mcp.Configured() {
+			return ProvisionModeMCP
+		}
+		return ProvisionModeCLI
+	}
+}
+
+// ChannelName describes the active Colab control channel for observability and UI display.
+func (c *CLIClient) ChannelName() string {
+	switch c.EffectiveProvisionMode() {
+	case ProvisionModeMCP:
+		if c.mcp != nil && c.mcp.Configured() {
+			return "colab-mcp+cli"
+		}
+	case ProvisionModeMCPThenCLI:
+		if c.mcp != nil && c.mcp.Configured() {
+			return "colab-mcp+cli"
+		}
+	}
+	return "colab-cli"
+}
+
+// MCPQuotaProject returns the configured GCP quota project for Colab MCP, if any.
+func (c *CLIClient) MCPQuotaProject() string {
+	if c.mcp == nil {
+		return ""
+	}
+	return c.mcp.QuotaProject()
+}
+
+// InvalidateMCPToken drops any cached MCP OAuth access token after re-authentication.
+func (c *CLIClient) InvalidateMCPToken() {
+	if c.mcp != nil {
+		c.mcp.InvalidateToken()
+	}
+}
+
+// ListRuntimeSpecs queries available Colab runtime specs via the official remote MCP server.
+func (c *CLIClient) ListRuntimeSpecs(ctx context.Context) ([]RuntimeSpec, error) {
+	if c.mcp == nil || !c.mcp.Configured() {
+		return nil, fmt.Errorf("%w: set COLAB_MCP_PROJECT to query Colab MCP runtime specs", ErrMCPConfig)
+	}
+	return c.mcp.ListRuntimeSpecsFresh(ctx)
 }
 
 // Bin returns the configured `colab` binary name or path.
@@ -310,6 +426,7 @@ const adoptOrphanPyScript = `import json, sys
 from colab_cli.common import AuthProvider, state
 from colab_cli.state import SessionState
 cfg, session_name, allowed_raw, auth_mode = sys.argv[1], sys.argv[2], json.loads(sys.argv[3]), sys.argv[4]
+prefer_ep = sys.argv[5].strip() if len(sys.argv) > 5 else ""
 pref = {str(a).upper(): i for i, a in enumerate(allowed_raw)}
 state.auth_provider = AuthProvider.ADC if auth_mode.lower() == "adc" else AuthProvider.OAUTH2
 if cfg:
@@ -324,7 +441,14 @@ orphans = [
 if not orphans:
     print("NO_ORPHAN")
     raise SystemExit(0)
-target = sorted(orphans, key=lambda a: pref.get(str(a.accelerator.value).upper(), 99))[0]
+target = None
+if prefer_ep:
+    for a in orphans:
+        if a.endpoint == prefer_ep or prefer_ep in str(a.endpoint):
+            target = a
+            break
+if target is None:
+    target = sorted(orphans, key=lambda a: pref.get(str(a.accelerator.value).upper(), 99))[0]
 s = SessionState(
     name=session_name,
     token=target.runtime_proxy_info.token,
@@ -344,8 +468,38 @@ print("ADOPTED:" + json.dumps({
     "variant": s.variant,
 }))`
 
+const registerSessionPyScript = `import json, sys
+from colab_cli.common import AuthProvider, state
+from colab_cli.state import SessionState
+cfg, auth_mode, raw_payload = sys.argv[1], sys.argv[2], json.loads(sys.argv[3])
+state.auth_provider = AuthProvider.ADC if auth_mode.lower() == "adc" else AuthProvider.OAUTH2
+if cfg:
+    state.config_path = cfg
+s = SessionState(
+    name=raw_payload["name"],
+    token=raw_payload["token"],
+    url=raw_payload["url"],
+    endpoint=raw_payload["endpoint"],
+    token_expires_at=raw_payload.get("token_expires_at") or None,
+    variant=raw_payload.get("variant") or "GPU",
+    accelerator=raw_payload.get("accelerator") or "NONE",
+    machine_shape=raw_payload.get("machine_shape") or "STANDARD",
+)
+state.store.add(s)
+print("REGISTERED:" + json.dumps({
+    "name": s.name,
+    "endpoint": s.endpoint,
+    "hardware": s.accelerator,
+    "machine_shape": s.machine_shape,
+    "variant": s.variant,
+}))`
+
 // AdoptOrphanSession binds any unassigned server runtime matching allowedGPUs into `sessionName`.
 func (c *CLIClient) AdoptOrphanSession(ctx context.Context, sessionName string, allowedGPUs []string) (*SessionInfo, error) {
+	return c.adoptOrphanSession(ctx, sessionName, allowedGPUs, "")
+}
+
+func (c *CLIClient) adoptOrphanSession(ctx context.Context, sessionName string, allowedGPUs []string, preferEndpoint string) (*SessionInfo, error) {
 	if strings.TrimSpace(sessionName) == "" {
 		return nil, fmt.Errorf("colab adopt: session name is required")
 	}
@@ -375,10 +529,14 @@ func (c *CLIClient) AdoptOrphanSession(ctx context.Context, sessionName string, 
 
 	allowedJSON, _ := json.Marshal(allowedGPUs)
 	pyBin := c.ResolvePythonInterpreter()
+	pyArgs := []string{"-c", adoptOrphanPyScript, c.sessionsConfig, sessionName, string(allowedJSON), c.AuthMode()}
+	if strings.TrimSpace(preferEndpoint) != "" {
+		pyArgs = append(pyArgs, strings.TrimSpace(preferEndpoint))
+	}
 	stdout, stderr, err := c.runner.Run(
 		ctx,
 		pyBin,
-		[]string{"-c", adoptOrphanPyScript, c.sessionsConfig, sessionName, string(allowedJSON), c.AuthMode()},
+		pyArgs,
 		c.defaultEnv(),
 		"",
 	)
@@ -416,7 +574,52 @@ func (c *CLIClient) AdoptOrphanSession(ctx context.Context, sessionName string, 
 	return nil, nil
 }
 
-// CreateSession requests one GPU runtime through official `colab new` while enforcing anti-risk-control pacing.
+func (c *CLIClient) registerMCPRuntimeSession(ctx context.Context, sessionName string, rt MCPRuntime) (*SessionInfo, error) {
+	if strings.TrimSpace(rt.ConnectionInfo.Token) == "" || strings.TrimSpace(rt.ConnectionInfo.URL) == "" {
+		return nil, fmt.Errorf("mcp runtime %q missing connectionInfo", rt.Name)
+	}
+	endpoint := rt.RuntimeID()
+	if endpoint == "" {
+		endpoint = sessionName
+	}
+	payload := map[string]string{
+		"name":             sessionName,
+		"token":            rt.ConnectionInfo.Token,
+		"url":              rt.ConnectionInfo.URL,
+		"endpoint":         endpoint,
+		"token_expires_at": rt.ConnectionInfo.ExpireTime,
+		"variant":          mcpVariantToCLIVariant(rt.RuntimeSpec.Variant),
+		"accelerator":      strings.ToUpper(strings.TrimSpace(rt.RuntimeSpec.Accelerator)),
+		"machine_shape":    mcpShapeToCLIShape(rt.RuntimeSpec.Shape),
+	}
+	raw, _ := json.Marshal(payload)
+	pyBin := c.ResolvePythonInterpreter()
+	stdout, stderr, err := c.runner.Run(
+		ctx,
+		pyBin,
+		[]string{"-c", registerSessionPyScript, c.sessionsConfig, c.AuthMode(), string(raw)},
+		c.defaultEnv(),
+		"",
+	)
+	combined := strings.TrimSpace(stdout + "\n" + stderr)
+	if classified := classifyCLIError(combined); classified != nil {
+		return nil, classified
+	}
+	if err != nil {
+		return nil, fmt.Errorf("register mcp runtime into colab store (%s): %w (%s)", sessionName, err, combined)
+	}
+	return &SessionInfo{
+		Name:         sessionName,
+		Endpoint:     endpoint,
+		Hardware:     payload["accelerator"],
+		MachineShape: payload["machine_shape"],
+		Variant:      payload["variant"],
+		Orphan:       false,
+	}, nil
+}
+
+// CreateSession requests one GPU runtime while enforcing anti-risk-control pacing.
+// Depending on ProvisionMode, it allocates via official Colab MCP (then adopts into `colab` CLI) or directly via `colab new`.
 func (c *CLIClient) CreateSession(ctx context.Context, req CreateSessionRequest) (SessionInfo, error) {
 	if strings.TrimSpace(req.SessionName) == "" {
 		return SessionInfo{}, fmt.Errorf("colab new: session name is required")
@@ -434,6 +637,68 @@ func (c *CLIClient) CreateSession(ctx context.Context, req CreateSessionRequest)
 	c.lastProbe = c.nowFn()
 	c.mu.Unlock()
 
+	mode := c.EffectiveProvisionMode()
+	switch mode {
+	case ProvisionModeMCP:
+		return c.createSessionViaMCP(ctx, req)
+	case ProvisionModeMCPThenCLI:
+		if c.mcp != nil && c.mcp.Configured() {
+			sess, err := c.createSessionViaMCP(ctx, req)
+			if err == nil {
+				return sess, nil
+			}
+			// Never double-hammer Colab with CLI when MCP already gave an authoritative pool/quota/auth decision.
+			if errors.Is(err, ErrPoolUnavailable) || errors.Is(err, ErrCircuitBreaker) || errors.Is(err, ErrAuthExpired) || errors.Is(err, ErrEntitlement) {
+				return SessionInfo{}, err
+			}
+		}
+		return c.createSessionViaCLI(ctx, req)
+	default:
+		return c.createSessionViaCLI(ctx, req)
+	}
+}
+
+func (c *CLIClient) createSessionViaMCP(ctx context.Context, req CreateSessionRequest) (SessionInfo, error) {
+	if c.mcp == nil || !c.mcp.Configured() {
+		return SessionInfo{}, fmt.Errorf("%w: COLAB_MCP_PROJECT is required when provision_mode=%q", ErrMCPConfig, c.EffectiveProvisionMode())
+	}
+	spec, err := c.mcp.ResolveSpec(ctx, req.GPU, req.HighMem)
+	if err != nil {
+		return SessionInfo{}, err
+	}
+	rt, err := c.mcp.CreateRuntime(ctx, spec)
+	if err != nil {
+		return SessionInfo{}, err
+	}
+
+	var allowed []string
+	if accel := strings.ToUpper(strings.TrimSpace(spec.Accelerator)); accel != "" && accel != "NONE" {
+		allowed = []string{accel}
+	}
+	preferEP := rt.RuntimeID()
+	for attempt := 0; attempt < 3; attempt++ {
+		if adopted, adoptErr := c.adoptOrphanSession(ctx, req.SessionName, allowed, preferEP); adoptErr == nil && adopted != nil {
+			return *adopted, nil
+		}
+		if attempt < 2 && c.adoptRetryDelay > 0 {
+			if err := c.sleepFn(ctx, c.adoptRetryDelay); err != nil {
+				break
+			}
+		}
+	}
+	if reg, regErr := c.registerMCPRuntimeSession(ctx, req.SessionName, rt); regErr == nil && reg != nil {
+		return *reg, nil
+	}
+	return SessionInfo{
+		Name:         req.SessionName,
+		Endpoint:     preferEP,
+		Hardware:     strings.ToUpper(strings.TrimSpace(spec.Accelerator)),
+		MachineShape: mcpShapeToCLIShape(spec.Shape),
+		Variant:      mcpVariantToCLIVariant(spec.Variant),
+	}, nil
+}
+
+func (c *CLIClient) createSessionViaCLI(ctx context.Context, req CreateSessionRequest) (SessionInfo, error) {
 	sub := []string{"new", "-s", req.SessionName}
 	if gpu := strings.ToUpper(strings.TrimSpace(req.GPU)); gpu != "" {
 		sub = append(sub, "--gpu", gpu)
